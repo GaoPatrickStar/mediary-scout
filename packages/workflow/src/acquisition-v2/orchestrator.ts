@@ -198,6 +198,9 @@ export interface AcquisitionV2Outcome {
 export interface RunAcquisitionV2Result extends AcquisitionAgentResult {
   outcome: AcquisitionV2Outcome;
   auditEvents: AuditEvent[];
+  /** Pre-rename original file names observed during this run (fileId -> basename),
+   *  used to preserve quality clues onto `episode_copies` even after canonical renaming. */
+  originalFileNames?: Record<string, string>;
   /** Drives on which season/movie target directories were materialized during this run. */
   touchedTargetDrives?: ReturnType<MultiDriveStorageV2["touchedTargetDrives"]>;
   /** Present only on a replace_request run. */
@@ -403,6 +406,11 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     // The agent's search keywords must reference the title — reject genre/year-only
     // fallbacks ("2026 电影") at the tool boundary so they never burn a search.
     titleTerms: [request.target.title, ...request.target.aliases],
+    // Landed episodes / movies are renamed to the media library's canonical display form.
+    canonicalTitle: request.target.title,
+    ...(typeof request.target.year === "number" && request.target.year > 1800
+      ? { canonicalYear: request.target.year }
+      : {}),
     ...(request.searchBudget === undefined ? {} : { searchBudget: request.searchBudget }),
     ...(request.presearchRetryDelayMs === undefined
       ? {}
@@ -840,10 +848,12 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
         ? `已完成:obtained=${result.coverage.obtained.join(",") || "-"}(finish 终结即停)`
         : result.text),
   });
+  const originalFileNames = sandbox.observedOriginalFileNames();
   return {
     ...result,
     outcome: { resourceSnapshots, decisions, transferAttempts },
     auditEvents: sandbox.auditTrail(),
+    ...(Object.keys(originalFileNames).length > 0 ? { originalFileNames } : {}),
     ...(storage instanceof MultiDriveStorageV2
       ? { touchedTargetDrives: storage.touchedTargetDrives() }
       : {}),

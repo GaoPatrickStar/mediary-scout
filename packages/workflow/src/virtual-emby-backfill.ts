@@ -21,6 +21,7 @@
 
 import type { ConnectedStorage } from "./account-credentials.js";
 import type { EpisodeCopy } from "./domain.js";
+import { buildQualityEvidence, serializeQualityEvidence } from "./media-quality.js";
 import type { StorageExecutor } from "./ports.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { inferSeasonFileEpisodeCode } from "./runner-v2.js";
@@ -247,7 +248,6 @@ function buildCopiesFromDirectoryListing(
 ): EpisodeCopy[] {
   if (videoFiles.length === 0) return [];
   const { state, storage, existingCodes, pointerlessCodes } = candidate;
-  const quality = state.season.qualityPreference?.trim() || null;
 
   if (state.title.type === "movie") {
     if (existingCodes.size > 0) return [];
@@ -258,6 +258,7 @@ function buildCopiesFromDirectoryListing(
     const filtered = filterOutTinySamples(sortVideosDesc(featureCandidates));
     const primary = filtered[0];
     if (!primary?.id) return [];
+    const movieQuality = serializeQualityEvidence(buildQualityEvidence({ originalName: primary.name ?? null }));
     return [
       {
         trackedSeasonId: state.season.id,
@@ -265,7 +266,7 @@ function buildCopiesFromDirectoryListing(
         storageId: storage.id,
         fileIds: [primary.id],
         sizeBytes: Number.isFinite(primary.sizeBytes) && primary.sizeBytes > 0 ? primary.sizeBytes : null,
-        quality,
+        quality: movieQuality,
         runId: BACKFILL_RUN_ID,
         recordedAt: nowIso,
         fileStatus: "present",
@@ -279,7 +280,7 @@ function buildCopiesFromDirectoryListing(
   const obtainedCodes = new Set(
     state.episodes.filter((ep) => ep.obtained).map((ep) => ep.episodeCode),
   );
-  const filesByCode = new Map<string, Array<{ id: string; sizeBytes: number }>>();
+  const filesByCode = new Map<string, Array<{ id: string; name?: string; sizeBytes: number }>>();
   for (const vf of videoFiles) {
     if (!vf.id || !vf.name?.trim() || isExtraOrTrailerFileName(vf.name)) continue;
     const code = inferSeasonFileEpisodeCode(vf.name, state.season.seasonNumber, vf.episodeCode);
@@ -293,7 +294,7 @@ function buildCopiesFromDirectoryListing(
       bucket = [];
       filesByCode.set(code, bucket);
     }
-    bucket.push({ id: vf.id, sizeBytes: vf.sizeBytes });
+    bucket.push({ id: vf.id, ...(vf.name ? { name: vf.name } : {}), sizeBytes: vf.sizeBytes });
   }
 
   const out: EpisodeCopy[] = [];
@@ -302,10 +303,14 @@ function buildCopiesFromDirectoryListing(
     const dedupIds: string[] = [];
     const seen = new Set<string>();
     let totalSize = 0;
+    let epQuality: string | null = null;
     for (const f of filtered) {
       if (seen.has(f.id)) continue;
       seen.add(f.id);
       dedupIds.push(f.id);
+      if (!epQuality && f.name) {
+        epQuality = serializeQualityEvidence(buildQualityEvidence({ originalName: f.name }));
+      }
       if (Number.isFinite(f.sizeBytes) && f.sizeBytes > 0) {
         totalSize += f.sizeBytes;
       }
@@ -317,7 +322,7 @@ function buildCopiesFromDirectoryListing(
       storageId: storage.id,
       fileIds: dedupIds,
       sizeBytes: totalSize > 0 ? totalSize : null,
-      quality,
+      quality: epQuality,
       runId: BACKFILL_RUN_ID,
       recordedAt: nowIso,
       fileStatus: "present",

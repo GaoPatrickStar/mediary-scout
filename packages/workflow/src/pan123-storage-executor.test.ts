@@ -386,8 +386,8 @@ describe("Pan123StorageExecutor.transfer", () => {
 
     expect(attempt.status).toBe("succeeded");
     expect(attempt.materializedFileIds).toEqual(["924511245739356595"]);
-    expect(sleeps.length).toBeGreaterThanOrEqual(2); // waited across the empty reads
-    expect(sleeps.every((ms) => ms === 2500)).toBe(true); // default interval aligns with the probe
+    // Progressive backoff across the 2 empty reads (600ms, 1000ms) + 1 stability confirm tick (800ms)
+    expect(sleeps).toEqual([600, 1000, 800]);
   });
 
   it("settle-poll exhausts and reports no_target_change when nothing ever lands (sleeps attempts-1 times)", async () => {

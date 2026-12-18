@@ -13,6 +13,8 @@ node_modules
 .DS_Store
 docs
 *.log
+*.jsonl
+quark-*-before-rename-*.json
 # Database dumps from ./scripts/pg-backup.sh and the updater. Never ship them into an image.
 backups
 .update.lock

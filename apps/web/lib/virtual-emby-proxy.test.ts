@@ -464,6 +464,108 @@ describe("streamProxiedDownload (zero-buffering Range proxy)", () => {
     });
     expect(ignoredRangeRes.status).toBe(502);
   });
+
+  it("prefetches upcoming sub-ranges concurrently and keeps mid-stream link refresh single-flight", async () => {
+    const payload = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"; // 36 bytes
+    const seenRanges: string[] = [];
+
+    const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
+      const hdrs = (init.headers ?? {}) as Record<string, string>;
+      const range = hdrs["Range"] ?? "";
+      seenRanges.push(range);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      if (!match) return new Response(payload, { status: 200 });
+      const start = Number(match[1]);
+      const end = Math.min(Number(match[2]), payload.length - 1);
+      if (start >= 10 && url.endsWith("/stale")) {
+        return new Response("Expired", { status: 412 });
+      }
+      return new Response(payload.slice(start, end + 1), {
+        status: 206,
+        headers: {
+          "Content-Type": "video/x-matroska",
+          "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+          "Content-Length": String(end - start + 1),
+          ETag: '"v1"',
+        },
+      });
+    });
+    const resolveFreshLink = vi.fn(async () => ({
+      url: "https://dl.quark.example/fresh",
+      headers: { Cookie: "__puus=rotated" },
+      supportsRedirect: false,
+      fileSize: payload.length,
+    }));
+
+    const res = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=0-",
+      chunkSizeBytes: 10,
+      prefetchChunks: 2,
+      link: {
+        url: "https://dl.quark.example/stale",
+        headers: { Cookie: "__puus=old" },
+        supportsRedirect: false,
+        fileSize: payload.length,
+      },
+      storageId: "cs_qk",
+      fileId: "fid_prefetch",
+      resolveFreshLink,
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl,
+    });
+
+    // Upcoming chunks are requested before the consumer has read the first chunk.
+    expect(seenRanges).toEqual(["bytes=0-9", "bytes=10-19", "bytes=20-29"]);
+    expect(res.status).toBe(206);
+    expect(res.headers.get("content-range")).toBe(`bytes 0-${payload.length - 1}/${payload.length}`);
+    expect(await res.text()).toBe(payload);
+    // Both prefetched chunks hit 412 on the stale link but share a single refresh.
+    expect(resolveFreshLink).toHaveBeenCalledTimes(1);
+    expect([...new Set(seenRanges)]).toEqual([
+      "bytes=0-9",
+      "bytes=10-19",
+      "bytes=20-29",
+      "bytes=30-35",
+    ]);
+  });
+
+  it("rejects the parallel prefetch stream when a prefetched chunk changes ETag", async () => {
+    const payload = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+      const hdrs = (init.headers ?? {}) as Record<string, string>;
+      const match = /^bytes=(\d+)-(\d+)$/.exec(hdrs["Range"] ?? "");
+      if (!match) return new Response(payload, { status: 200 });
+      const start = Number(match[1]);
+      const end = Math.min(Number(match[2]), payload.length - 1);
+      return new Response(payload.slice(start, end + 1), {
+        status: 206,
+        headers: {
+          "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+          "Content-Length": String(end - start + 1),
+          ETag: start >= 10 ? '"v2"' : '"v1"',
+        },
+      });
+    });
+    const res = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=0-",
+      chunkSizeBytes: 10,
+      prefetchChunks: 2,
+      link: {
+        url: "https://dl.quark.example/fresh",
+        headers: {},
+        supportsRedirect: false,
+        fileSize: payload.length,
+      },
+      storageId: "cs_qk",
+      fileId: "fid_prefetch_etag",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl,
+    });
+    await expect(res.text()).rejects.toThrow(/ETag mismatch/);
+  });
 });
 
 describe("getVirtualEmbyTmdbImageBaseUrl", () => {

@@ -9,6 +9,8 @@ export * from "./season-sync.js";
 export * from "./ports.js";
 export * from "./fakes.js";
 export * from "./episode-code.js";
+export * from "./media-quality.js";
+export * from "./quality-upgrade.js";
 export * from "./account-credentials.js";
 export * from "./workflow-scope.js";
 export * from "./auth/password.js";

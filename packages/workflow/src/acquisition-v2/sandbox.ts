@@ -24,6 +24,13 @@ import {
   type AgentMemoryWrite,
 } from "../agent-memory.js";
 import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
+import {
+  canonicalEpisodeFileName,
+  canonicalMovieFileName,
+  isNonEpisodeExtraFileName,
+  seasonEpisodeCodeFromFileName,
+} from "../episode-code.js";
+import { isBrandStorageAuthError } from "../storage-auth-error.js";
 import { candidateDriveLabel } from "./resource-link.js";
 
 /** Quality / subtitle / source tokens that PanSou share titles almost never carry,
@@ -102,6 +109,61 @@ function sourceHealthWarning(health: MergedSourceHealth | undefined): string | u
     case "unreachable":
       return `搜索源「${sources}」本次连不上,一个候选都没能取回。这是搜索源故障,不是这部片子没有资源:「没有资源」这个结论不被这份证据支持,不要 reportNoCoverage;请如实说明是搜索源不可用。`;
   }
+}
+
+/** Make a title safe as a file name stem (strip path separators / reserved chars). */
+function safeFileTitle(title: string): string {
+  return title
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[.]+$/g, "");
+}
+
+function fileExtension(name: string): string {
+  return /\.[A-Za-z0-9]+$/.exec(name)?.[0]?.toLowerCase() ?? "";
+}
+
+function stripFileExtension(name: string): string {
+  const ext = fileExtension(name);
+  return ext ? name.slice(0, name.length - ext.length) : name;
+}
+
+/** Wanted name if free (case-insensitive within one drive directory), else `stem (2).ext`, … */
+function uniqueNameInDir(wanted: string, usedLower: ReadonlySet<string>): string {
+  if (!usedLower.has(wanted.toLowerCase())) return wanted;
+  const ext = fileExtension(wanted);
+  const stem = ext ? wanted.slice(0, wanted.length - ext.length) : wanted;
+  for (let n = 2; ; n++) {
+    const candidate = `${stem} (${n})${ext}`;
+    if (!usedLower.has(candidate.toLowerCase())) return candidate;
+  }
+}
+
+/** Extract drive bucket key from a file id: `<storageId>::<rawId>` in multi-drive mode,
+ *  or `""` in single-drive mode so per-drive name collision sets never bleed across drives. */
+function driveBucketOfFileId(fileId: string): string {
+  const sep = fileId.indexOf("::");
+  return sep > 0 ? fileId.slice(0, sep) : "";
+}
+
+/** Whether a rename error signals an auth/rate-limit/budget stop — abort the remaining
+ *  rename batch immediately instead of hammering the drive for every remaining episode. */
+function isAbortRenameBatchError(error: unknown): boolean {
+  if (isBrandStorageAuthError(error)) return true;
+  const msg = error instanceof Error ? error.message : String(error);
+  return /风控|频控|请求.*频繁|访问.*阻断|rate\s*limit|too\s*many\s*requests|budget|上限|配额|登录|鉴权|unauthorized|401|429/i.test(
+    msg,
+  );
+}
+
+/** Match a subtitle stem against a video stem (aligned with virtual-emby-subtitles.ts:
+ *  exact stem OR followed by `.`, `_`, `-`, space, `[`, `(`). */
+function isMatchingSubtitleStem(subStem: string, videoOldStem: string): boolean {
+  if (subStem === videoOldStem) return true;
+  if (!subStem.startsWith(videoOldStem)) return false;
+  const next = subStem[videoOldStem.length];
+  return next === "." || next === "_" || next === "-" || next === " " || next === "[" || next === "(";
 }
 
 /** Rows viewResourceSnapshot renders before it truncates on a single-brand snapshot. */
@@ -266,6 +328,12 @@ export interface TaskSandboxOptions {
    *  keywords are NOT checked against them: the agent may search any name,
    *  繁体/英文 included. */
   titleTerms?: string[];
+  /** Display title used to normalize landed episode / movie names:
+   *  TV/anime: `标题 SxxEyy.ext`; movie: `标题 (年份).ext` (subtitles follow video stem).
+   *  Absent = keep the provider's original names (legacy/tests). */
+  canonicalTitle?: string;
+  /** Release year used for canonical movie naming (`标题 (年份).ext`). */
+  canonicalYear?: number;
   /** Movie-only "中文字幕软兜底": when true, the search budget becomes 8+2 (a
    *  RESERVE the agent is told about), and on budget exhaustion the agent is
    *  authorized to land a raw-name match of the CORRECT film as last-resort
@@ -419,6 +487,9 @@ export class TaskSandbox {
   private readonly movieDir: string | undefined;
   private readonly need: string[];
   private readonly titleTerms: readonly string[];
+  /** 媒体库显示标题 — when set, landed videos are normalized to `标题 SxxEyy.ext` / `标题 (年份).ext`. */
+  private readonly canonicalTitle: string | undefined;
+  private readonly canonicalYear: number | undefined;
   private readonly subtitleFallback: boolean;
   /** Reserve-zone threshold (movie 8+2) — undefined disables the reserve zone. */
   private readonly softThreshold: number | undefined;
@@ -456,6 +527,11 @@ export class TaskSandbox {
   private readonly memory: TaskSandboxOptions["memory"];
   /** Writes + deletes made by this task (capped at AGENT_MEMORY_LIMITS.changesPerRunMax). */
   private memoryChanges = 0;
+  /** Pre-rename original filenames captured for files moved/landed during this run,
+   *  keyed by file id (both scoped and raw). Preserves quality clues after canonical renaming. */
+  private readonly originalFileNames = new Map<string, string>();
+  /** Files whose landing rename was deferred due to auth/rate-limit/budget abort. */
+  private readonly renamePendingFileIds = new Set<string>();
   /** Set the moment a video/subtitle transfer is ATTEMPTED (before the provider call,
    *  so a transfer that threw still counts). Read by hasTransferEvidence. */
   private transferAttempted = false;
@@ -528,6 +604,11 @@ export class TaskSandbox {
     this.movieDir = options.targetMovieDirectoryId;
     this.need = [...(options.need ?? [])];
     this.titleTerms = options.titleTerms ?? [];
+    this.canonicalTitle = options.canonicalTitle?.trim() || undefined;
+    this.canonicalYear =
+      typeof options.canonicalYear === "number" && Number.isFinite(options.canonicalYear) && options.canonicalYear > 1800
+        ? Math.trunc(options.canonicalYear)
+        : undefined;
     this.subtitleProvider = options.subtitleProvider;
     this.localSubtitlePort = options.localSubtitlePort;
     this.memory = options.memory;
@@ -572,6 +653,385 @@ export class TaskSandbox {
    *  dirs, even single-season, so their staging is a separate directory. */
   private isMovieRun(): boolean {
     return this.movieDir !== undefined && this.seasonDirs.size === 0;
+  }
+
+  /** Capture original pre-rename file name (both scoped and raw id) so quality
+   *  clues survive canonical renaming and can be persisted onto `episode_copies`. */
+  private rememberOriginalName(fileId: string, path: string): void {
+    const base = path.split("/").pop() ?? path;
+    if (!base) return;
+    if (!this.originalFileNames.has(fileId)) {
+      this.originalFileNames.set(fileId, base);
+    }
+    const sep = fileId.indexOf("::");
+    if (sep > 0) {
+      const rawId = fileId.slice(sep + 2);
+      if (rawId && !this.originalFileNames.has(rawId)) {
+        this.originalFileNames.set(rawId, base);
+      }
+    }
+  }
+
+  /** Pre-rename original file names observed during this run (fileId → basename). */
+  observedOriginalFileNames(): Record<string, string> {
+    return Object.fromEntries(this.originalFileNames);
+  }
+
+  /** File IDs that landed cleanly on disk but whose canonical rename was aborted
+   *  mid-batch (auth/rate-limit/budget) and remains pending. */
+  pendingRenameFileIds(): string[] {
+    return [...this.renamePendingFileIds];
+  }
+
+  /** Rename the videos this move just landed (and their sibling subtitles) in a
+   *  season dir to `标题 SxxEyy.ext`, matching what the media library shows.
+   *  Skips protected files, files without a parseable episode code, and names
+   *  already in canonical form; a name already taken in the SAME drive dir gets
+   *  ` (2)` etc. (case-insensitive per drive bucket so multi-drive seasons never
+   *  collide across drives). Aborts the remaining batch immediately on auth,
+   *  rate-limit or API-budget errors while keeping the landed files intact. */
+  private async normalizeLandedEpisodeNames(
+    season: number,
+    directoryId: string,
+    movedFileIds: readonly string[],
+  ): Promise<void> {
+    if (!this.storage || !this.canonicalTitle) return;
+    const title = safeFileTitle(this.canonicalTitle);
+    if (!title) return;
+    const files = await this.listTreeOf(directoryId);
+    const present = new Map(files.map((file) => [file.id, file]));
+    // Isolate used names per drive bucket (multi-drive `listTreeOf` merges all drives).
+    const usedNamesByDrive = new Map<string, Set<string>>();
+    const usedSetFor = (driveKey: string): Set<string> => {
+      let set = usedNamesByDrive.get(driveKey);
+      if (!set) {
+        set = new Set<string>();
+        usedNamesByDrive.set(driveKey, set);
+      }
+      return set;
+    };
+    for (const file of files) {
+      if (file.path.includes("/")) continue;
+      const base = file.path.split("/").pop() ?? file.path;
+      usedSetFor(driveBucketOfFileId(file.id)).add(base.toLowerCase());
+    }
+
+    const videoRenames: Array<{
+      id: string;
+      driveKey: string;
+      oldName: string;
+      oldStem: string;
+      newStem: string;
+      newName: string;
+    }> = [];
+    for (const id of movedFileIds) {
+      if (this.protectedFiles.has(id)) continue;
+      const file = present.get(id);
+      if (!file || file.path.includes("/") || !file.isVideo) continue;
+      const name = file.path;
+      this.rememberOriginalName(id, name);
+      const code = seasonEpisodeCodeFromFileName(name, season);
+      if (!code) continue;
+      const canonical = canonicalEpisodeFileName({ title, episodeCode: code, sourceName: name });
+      if (canonical.toLowerCase() === name.toLowerCase()) continue;
+      const driveKey = driveBucketOfFileId(id);
+      const usedLower = usedSetFor(driveKey);
+      const newName = uniqueNameInDir(canonical, usedLower);
+      usedLower.add(newName.toLowerCase());
+      videoRenames.push({
+        id,
+        driveKey,
+        oldName: name,
+        oldStem: stripFileExtension(name),
+        newStem: stripFileExtension(newName),
+        newName,
+      });
+    }
+    // Subtitles ride with their video's stem on the SAME drive — Virtual Emby pairs
+    // them that way — and are renamed only after their video's rename succeeded.
+    const subtitleRenames = new Map<string, Array<{ id: string; newName: string }>>();
+    for (const id of movedFileIds) {
+      if (this.protectedFiles.has(id)) continue;
+      const file = present.get(id);
+      if (!file || file.path.includes("/") || !file.isSubtitle || file.isVideo) continue;
+      const name = file.path;
+      const driveKey = driveBucketOfFileId(id);
+      const usedLower = usedSetFor(driveKey);
+      const ext = fileExtension(name);
+      const stem = stripFileExtension(name);
+      for (const video of videoRenames) {
+        if (video.driveKey !== driveKey) continue;
+        if (!isMatchingSubtitleStem(stem, video.oldStem)) continue;
+        const wanted = `${video.newStem}${stem.slice(video.oldStem.length)}${ext}`;
+        const newName = uniqueNameInDir(wanted, usedLower);
+        usedLower.add(newName.toLowerCase());
+        const list = subtitleRenames.get(video.id) ?? [];
+        list.push({ id, newName });
+        subtitleRenames.set(video.id, list);
+        break;
+      }
+    }
+
+    const abortedDrives = new Set<string>();
+    let abortedReason: string | null = null;
+    const deferredIds: string[] = [];
+    for (const video of videoRenames) {
+      if (abortedDrives.has(video.driveKey)) {
+        this.renamePendingFileIds.add(video.id);
+        deferredIds.push(video.id);
+        continue;
+      }
+      try {
+        await this.storage.renameFile({ directoryId, fileId: video.id, newName: video.newName });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        console.log(`[sandbox] rename ${video.oldStem} → ${video.newName} failed: ${msg}`);
+        if (isAbortRenameBatchError(error)) {
+          abortedDrives.add(video.driveKey);
+          abortedReason ??= msg;
+          this.renamePendingFileIds.add(video.id);
+          deferredIds.push(video.id);
+        }
+        continue; // the video keeps its old name; its subtitles must keep theirs too
+      }
+      for (const sub of subtitleRenames.get(video.id) ?? []) {
+        if (abortedDrives.has(video.driveKey)) {
+          this.renamePendingFileIds.add(sub.id);
+          deferredIds.push(sub.id);
+          continue;
+        }
+        try {
+          await this.storage.renameFile({ directoryId, fileId: sub.id, newName: sub.newName });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          console.log(`[sandbox] subtitle rename ${sub.id} → ${sub.newName} failed: ${msg}`);
+          if (isAbortRenameBatchError(error)) {
+            abortedDrives.add(video.driveKey);
+            abortedReason ??= msg;
+            this.renamePendingFileIds.add(sub.id);
+            deferredIds.push(sub.id);
+            break;
+          }
+        }
+      }
+    }
+    if (deferredIds.length > 0) {
+      this.auditEvents.push({
+        type: "landing_rename_deferred",
+        message: `文件已落盘，但规范重命名因网盘鉴权/频控/预算中止，${deferredIds.length} 个文件待后续补齐命名（${abortedReason ?? "unknown"}）`,
+        data: {
+          season,
+          deferredCount: deferredIds.length,
+          deferredFileIds: deferredIds.slice(0, 50),
+          reason: abortedReason ?? "unknown",
+        },
+      });
+    }
+  }
+
+  /**
+   * Normalize the single non-protected main movie video (and its matching sibling
+   * subtitles) in `movieDir` to `标题 (年份).ext` (or `标题.ext` when year is absent).
+   *
+   * Safety guards:
+   * - Operates per drive bucket (`storageId`), so multi-drive movie dirs never collide.
+   * - Only renames on a drive when there is EXACTLY ONE non-protected video file there
+   *   (multi-version packs or bundled trailers wait until the agent removes extras via
+   *   `deleteFiles`).
+   * - Never touches or overwrites protected copies (during replace/upgrade verification,
+   *   a new copy colliding with a protected old copy safely receives ` (2)`).
+   * - Captures the original filename before renaming so `episode_copies.quality` keeps
+   *   release quality evidence.
+   */
+  private async normalizeLandedMovieNames(directoryId: string): Promise<void> {
+    if (!this.storage || !this.canonicalTitle || directoryId !== this.movieDir) return;
+    const title = safeFileTitle(this.canonicalTitle);
+    if (!title) return;
+
+    const files = await this.listTreeOf(directoryId);
+    const flatByDrive = new Map<string, SimTreeFile[]>();
+    for (const file of files) {
+      if (file.path.includes("/")) continue;
+      if (file.isVideo) this.rememberOriginalName(file.id, file.path);
+      const driveKey = driveBucketOfFileId(file.id);
+      const list = flatByDrive.get(driveKey) ?? [];
+      list.push(file);
+      flatByDrive.set(driveKey, list);
+    }
+
+    const deferredIds: string[] = [];
+    let abortedReason: string | undefined;
+
+    for (const [driveKey, driveFiles] of flatByDrive.entries()) {
+      const mutableVideos = driveFiles.filter((f) => f.isVideo && !this.protectedFiles.has(f.id));
+      if (mutableVideos.length !== 1) continue;
+      const video = mutableVideos[0]!;
+      if (isNonEpisodeExtraFileName(video.path)) continue;
+
+      const canonical = canonicalMovieFileName({
+        title,
+        year: this.canonicalYear ?? null,
+        sourceName: video.path,
+      });
+      if (canonical.toLowerCase() === video.path.toLowerCase()) continue;
+
+      const usedLower = new Set(driveFiles.map((f) => f.path.toLowerCase()));
+      // Exclude the video's own current name from collision checks
+      usedLower.delete(video.path.toLowerCase());
+      const newName = uniqueNameInDir(canonical, usedLower);
+      if (newName.toLowerCase() === video.path.toLowerCase()) continue;
+      usedLower.add(newName.toLowerCase());
+
+      const oldStem = stripFileExtension(video.path);
+      const newStem = stripFileExtension(newName);
+      const subTargets: Array<{ id: string; newName: string }> = [];
+      for (const file of driveFiles) {
+        if (!file.isSubtitle || file.isVideo || this.protectedFiles.has(file.id)) continue;
+        const stem = stripFileExtension(file.path);
+        if (!isMatchingSubtitleStem(stem, oldStem)) continue;
+        const ext = fileExtension(file.path);
+        const wanted = `${newStem}${stem.slice(oldStem.length)}${ext}`;
+        usedLower.delete(file.path.toLowerCase());
+        const targetSubName = uniqueNameInDir(wanted, usedLower);
+        usedLower.add(targetSubName.toLowerCase());
+        if (targetSubName.toLowerCase() !== file.path.toLowerCase()) {
+          subTargets.push({ id: file.id, newName: targetSubName });
+        }
+      }
+
+      try {
+        await this.storage.renameFile({ directoryId, fileId: video.id, newName });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        console.log(`[sandbox] movie landing rename ${video.id} → ${newName} failed: ${msg}`);
+        if (isAbortRenameBatchError(error)) {
+          abortedReason ??= msg;
+          this.renamePendingFileIds.add(video.id);
+          deferredIds.push(video.id);
+        }
+        continue;
+      }
+
+      for (const sub of subTargets) {
+        try {
+          await this.storage.renameFile({ directoryId, fileId: sub.id, newName: sub.newName });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          console.log(`[sandbox] movie subtitle rename ${sub.id} → ${sub.newName} failed: ${msg}`);
+          if (isAbortRenameBatchError(error)) {
+            abortedReason ??= msg;
+            this.renamePendingFileIds.add(sub.id);
+            deferredIds.push(sub.id);
+            break;
+          }
+        }
+      }
+      void driveKey;
+    }
+
+    if (deferredIds.length > 0) {
+      this.auditEvents.push({
+        type: "landing_rename_deferred",
+        message: `电影文件已落盘，但规范重命名因网盘鉴权/频控/预算中止，${deferredIds.length} 个文件待后续补齐命名（${abortedReason ?? "unknown"}）`,
+        data: {
+          movie: true,
+          deferredCount: deferredIds.length,
+          deferredFileIds: deferredIds.slice(0, 50),
+          reason: abortedReason ?? "unknown",
+        },
+      });
+    }
+  }
+
+  /**
+   * After a non-replace `deleteFiles` removes an older/smaller duplicate in a target
+   * directory, safely recover any remaining unique ` (2)`..` (99)` collision-suffixed
+   * video (and its matching sibling subtitles) back to its clean canonical name when
+   * the base name is now completely free on that drive.
+   *
+   * Never runs during replace/upgrade verification runs and never touches protected files
+   * or 4-digit year parentheses such as `盗梦空间 (2010).mkv`.
+   */
+  private async recoverDedupCollisionNames(directoryId: string): Promise<void> {
+    if (!this.storage || !this.canonicalTitle || this.replace) return;
+    const files = await this.listTreeOf(directoryId);
+    const flatByDrive = new Map<string, SimTreeFile[]>();
+    for (const file of files) {
+      if (file.path.includes("/")) continue;
+      const driveKey = driveBucketOfFileId(file.id);
+      const list = flatByDrive.get(driveKey) ?? [];
+      list.push(file);
+      flatByDrive.set(driveKey, list);
+    }
+
+    // Match collision suffix ` (2)`..` (99)` strictly — never 4-digit release years like ` (2010)`.
+    const COLLISION_SUFFIX_RE = /^(.+) \((\d{1,2})\)(\.[A-Za-z0-9]+)$/;
+    const stripCollisionStem = (name: string): string => {
+      const m = COLLISION_SUFFIX_RE.exec(name);
+      if (m?.[1] && m[2] && Number(m[2]) >= 2) return m[1];
+      return stripFileExtension(name);
+    };
+
+    for (const driveFiles of flatByDrive.values()) {
+      const usedLower = new Set(driveFiles.map((f) => f.path.toLowerCase()));
+      const videos = driveFiles.filter((f) => f.isVideo);
+      const countByBaseStemLower = new Map<string, number>();
+      for (const v of videos) {
+        const key = stripCollisionStem(v.path).toLowerCase();
+        countByBaseStemLower.set(key, (countByBaseStemLower.get(key) ?? 0) + 1);
+      }
+
+      for (const video of videos) {
+        if (this.protectedFiles.has(video.id)) continue;
+        const m = COLLISION_SUFFIX_RE.exec(video.path);
+        if (!m?.[1] || !m[2] || !m[3]) continue;
+        if (Number(m[2]) < 2) continue;
+
+        const baseStem = m[1];
+        const ext = m[3];
+        const recoveredName = `${baseStem}${ext}`;
+        // Must be the sole remaining video for this canonical base stem on this drive,
+        // and the recovered name must not collide with any existing file.
+        if ((countByBaseStemLower.get(baseStem.toLowerCase()) ?? 0) !== 1) continue;
+        if (usedLower.has(recoveredName.toLowerCase())) continue;
+
+        const oldStem = stripFileExtension(video.path);
+        const subTargets: Array<{ id: string; newName: string }> = [];
+        for (const sub of driveFiles) {
+          if (!sub.isSubtitle || sub.isVideo || this.protectedFiles.has(sub.id)) continue;
+          const subStem = stripFileExtension(sub.path);
+          if (!isMatchingSubtitleStem(subStem, oldStem)) continue;
+          const subExt = fileExtension(sub.path);
+          const wanted = `${baseStem}${subStem.slice(oldStem.length)}${subExt}`;
+          if (usedLower.has(wanted.toLowerCase())) continue;
+          subTargets.push({ id: sub.id, newName: wanted });
+        }
+
+        try {
+          await this.storage.renameFile({ directoryId, fileId: video.id, newName: recoveredName });
+          usedLower.delete(video.path.toLowerCase());
+          usedLower.add(recoveredName.toLowerCase());
+        } catch (error) {
+          if (isAbortRenameBatchError(error)) {
+            this.renamePendingFileIds.add(video.id);
+            break;
+          }
+          continue;
+        }
+
+        for (const sub of subTargets) {
+          try {
+            await this.storage.renameFile({ directoryId, fileId: sub.id, newName: sub.newName });
+            usedLower.add(sub.newName.toLowerCase());
+          } catch (error) {
+            if (isAbortRenameBatchError(error)) {
+              this.renamePendingFileIds.add(sub.id);
+              break;
+            }
+          }
+        }
+      }
+    }
   }
 
   /** Remember which candidate materialized which files this run (reportReplacement
@@ -1232,6 +1692,9 @@ export class TaskSandbox {
       );
     }
     const stagingIds = new Set(stagingTree.map((file) => file.id));
+    for (const file of stagingTree) {
+      if (file.isVideo) this.rememberOriginalName(file.id, file.path);
+    }
     const outOfScope = resolved.flatMap((move) => move.fileIds).filter((fileId) => !stagingIds.has(fileId));
     if (outOfScope.length > 0) {
       throw new Error(`SANDBOX_FILES_NOT_IN_STAGING: ${outOfScope.join(",")}`);
@@ -1262,6 +1725,19 @@ export class TaskSandbox {
         }
         for (const fileId of move.fileIds) {
           this.unmovedFileIds.delete(fileId);
+        }
+        // Landed flat in the season: normalize this call's files to the media
+        // library's `标题 SxxEyy.ext` display name (subtitles follow their video's
+        // stem). Only files moved THIS call are touched — pre-existing/protected
+        // copies keep their names; a rename failure never undoes a landed move.
+        if (move.season !== undefined && move.targetDir !== this.stagingDirectoryId) {
+          try {
+            await this.normalizeLandedEpisodeNames(move.season, move.targetDir, move.fileIds);
+          } catch (error) {
+            console.log(
+              `[sandbox] landing name normalize failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
         }
       } catch (error) {
         const landedIds = new Set(landed ?? []);
@@ -1316,6 +1792,18 @@ export class TaskSandbox {
     this.markThrown(deleted);
     for (const fileId of deleted) {
       this.unmovedFileIds.delete(fileId);
+    }
+    if (deleted.length > 0 && this.allTargetDirIds().includes(directoryId)) {
+      try {
+        await this.recoverDedupCollisionNames(directoryId);
+        if (directoryId === this.movieDir) {
+          await this.normalizeLandedMovieNames(directoryId);
+        }
+      } catch (error) {
+        console.log(
+          `[sandbox] post-delete name normalize failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
     return { deleted, directory: await this.listTreeOf(directoryId) };
   }
@@ -1405,6 +1893,9 @@ export class TaskSandbox {
     }
     const root = this.movieDir;
     const tree = await this.listTreeOf(root);
+    for (const file of tree) {
+      if (file.isVideo) this.rememberOriginalName(file.id, file.path);
+    }
     // Replace run: the old film (and anything beside it) stays exactly where it was —
     // it is neither lifted nor swept away with a wrapper.
     const nested = tree.filter(
@@ -1436,6 +1927,13 @@ export class TaskSandbox {
     if (unlifted.length > 0) {
       throw new Error(
         `FLATTEN_NOT_DONE: ${unlifted.length} file(s) did not move out of their wrapper (${unlifted.map((file) => file.id).join(",")}) — the wrapper holding them was kept; call flattenMovie again`,
+      );
+    }
+    try {
+      await this.normalizeLandedMovieNames(root);
+    } catch (error) {
+      console.log(
+        `[sandbox] movie landing name normalize failed: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
     return { movie: await this.listTreeOf(root) };

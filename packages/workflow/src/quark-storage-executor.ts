@@ -83,6 +83,10 @@ export class QuarkStorageExecutor implements StorageExecutor {
   private readonly client: QuarkCookieClient;
   private readonly profile: CloudDriveProfile;
   private readonly writeScopeDirectoryIds: Set<string>;
+  /** Verified descendant directory fids cached for this executor's lifetime to avoid
+   *  redundant N×depth getFileInfo ancestor walks during multi-file operations (e.g.
+   *  batch rename in one Season dir). Invalidated on removeDirectory / deleteFiles. */
+  private readonly verifiedScopeCache = new Set<string>();
   private readonly protectedDirectoryIds: Set<string>;
   private readonly minVideoSizeBytes: number;
   private readonly videoExtensions: Set<string>;
@@ -290,6 +294,9 @@ export class QuarkStorageExecutor implements StorageExecutor {
     }
     if (removableDirectoryIds.length > 0) {
       await this.client.deleteFiles(removableDirectoryIds);
+      for (const id of removableDirectoryIds) {
+        this.verifiedScopeCache.delete(id);
+      }
     }
     return { moved, removed: removableDirectoryIds };
   }
@@ -300,6 +307,7 @@ export class QuarkStorageExecutor implements StorageExecutor {
       throw new Error(`SAFETY_VIOLATION: refusing to remove protected/root directory fid=${safe}`);
     }
     await this.client.deleteFiles([safe]);
+    this.verifiedScopeCache.delete(safe);
     return { removed: true };
   }
 
@@ -488,9 +496,10 @@ export class QuarkStorageExecutor implements StorageExecutor {
     if (this.writeScopeDirectoryIds.size === 0) {
       return normalized;
     }
-    if (this.writeScopeDirectoryIds.has(normalized)) {
+    if (this.writeScopeDirectoryIds.has(normalized) || this.verifiedScopeCache.has(normalized)) {
       return normalized;
     }
+    const visited: string[] = [normalized];
     let cursor = normalized;
     for (let depth = 0; depth < this.maxWriteScopeDepth; depth++) {
       let info;
@@ -506,9 +515,13 @@ export class QuarkStorageExecutor implements StorageExecutor {
       if (!parent || parent === "0") {
         break;
       }
-      if (this.writeScopeDirectoryIds.has(parent)) {
+      if (this.writeScopeDirectoryIds.has(parent) || this.verifiedScopeCache.has(parent)) {
+        for (const id of visited) {
+          this.verifiedScopeCache.add(id);
+        }
         return normalized;
       }
+      visited.push(parent);
       cursor = parent;
     }
     throw new Error(

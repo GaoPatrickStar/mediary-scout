@@ -370,3 +370,44 @@ describe("createDirectory tolerates UC's eventually-consistent listing", () => {
     await expect(exec.createDirectory({ name: "Season 1", parentId: "ROOT" })).rejects.toThrow(/50000/);
   });
 });
+
+describe("write-scope ancestor cache for batch renames", () => {
+  it("caches verified descendant directory fids across renames and invalidates on removeDirectory", async () => {
+    const { client, files } = makeFakeClient();
+    files.set("TV", { fid: "TV", file_name: "TV", dir: true, size: 0, pdir_fid: "ROOT" });
+    files.set("SHOW", { fid: "SHOW", file_name: "仙逆", dir: true, size: 0, pdir_fid: "TV" });
+    files.set("S01", { fid: "S01", file_name: "Season 01", dir: true, size: 0, pdir_fid: "SHOW" });
+    for (let i = 1; i <= 5; i += 1) {
+      files.set(`ep${i}`, {
+        fid: `ep${i}`,
+        file_name: `0${i}.mp4`,
+        dir: false,
+        size: 1000,
+        pdir_fid: "S01",
+      });
+    }
+
+    let getFileInfoCalls = 0;
+    const origGetFileInfo = client.getFileInfo.bind(client);
+    client.getFileInfo = async (fid: string) => {
+      getFileInfoCalls += 1;
+      return origGetFileInfo(fid);
+    };
+
+    const exec = quarkExecutor(client);
+    for (let i = 1; i <= 5; i += 1) {
+      await exec.renameFile({ directoryId: "S01", fileId: `ep${i}`, newName: `仙逆 S01E0${i}.mp4` });
+    }
+    // Without directory caching, 5 files * 3 hops (S01 -> SHOW -> TV) = 15 getFileInfo calls.
+    // With caching: 1st file walks S01 -> SHOW -> TV (3 calls), then files 2..5 hit S01 cache (0 calls)!
+    expect(getFileInfoCalls).toBe(3);
+
+    // Removing S01 invalidates its cached scope entry
+    await exec.removeDirectory("S01");
+    files.set("S01", { fid: "S01", file_name: "Season 01", dir: true, size: 0, pdir_fid: "OUTSIDE" });
+    files.set("ep6", { fid: "ep6", file_name: "06.mp4", dir: false, size: 1000, pdir_fid: "S01" });
+    await expect(
+      exec.renameFile({ directoryId: "S01", fileId: "ep6", newName: "bad.mp4" }),
+    ).rejects.toThrow(/WRITE_SCOPE_VIOLATION/);
+  });
+});
