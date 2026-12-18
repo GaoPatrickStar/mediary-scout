@@ -494,6 +494,12 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
    *  does not already exist — never overwrites existing rows or `missing_on_drive` tombstones.
    *  Returns the count of newly inserted rows. */
   insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number>;
+  /** Fill in the file pointers of copy rows that were recorded WITHOUT any `file_ids`
+   *  (a listing truncated by a paged drive API leaves the episode marked obtained but
+   *  unplayable). Only rows with an EMPTY `file_ids` and a non-tombstoned status are
+   *  touched — a row that already has file ids is never rewritten and a
+   *  `missing_on_drive` tombstone is never resurrected. Returns rows updated. */
+  fillEpisodeCopyFileIds?(copies: readonly EpisodeCopy[]): Promise<number>;
   /** Lazily update physical file status of one drive copy (e.g. `missing_on_drive` on 404)
    *  WITHOUT mutating `episode_states.obtained`, so patrol never resurrects user-deleted files. */
   setEpisodeCopyFileStatus?(input: {
@@ -986,6 +992,30 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       inserted += 1;
     }
     return inserted;
+  }
+
+  async fillEpisodeCopyFileIds(copies: readonly EpisodeCopy[]): Promise<number> {
+    let updated = 0;
+    for (const copy of copies) {
+      if (copy.fileIds.length === 0) continue;
+      const key = this.episodeCopyKey(copy.trackedSeasonId, copy.episodeCode, copy.storageId);
+      const existing = this.episodeCopies.get(key);
+      // Only a pointer-less, non-tombstoned row is repairable.
+      if (!existing || existing.fileIds.length > 0) continue;
+      if (existing.fileStatus === "missing_on_drive") continue;
+      const sizeBytes =
+        copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null;
+      this.episodeCopies.set(
+        key,
+        this.normalizeEpisodeCopy(copy, "present", copy.verifiedAt ?? copy.recordedAt, {
+          fileIds: [...copy.fileIds],
+          sizeBytes: sizeBytes ?? existing.sizeBytes ?? null,
+          quality: copy.quality ?? existing.quality ?? null,
+        }),
+      );
+      updated += 1;
+    }
+    return updated;
   }
 
   async markEpisodeCopyFileMissing(input: {

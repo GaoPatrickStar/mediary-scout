@@ -2014,6 +2014,36 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return inserted;
   }
 
+  async fillEpisodeCopyFileIds(copies: readonly EpisodeCopy[]): Promise<number> {
+    if (copies.length === 0) return 0;
+    const stmt = this.db.prepare(
+      "UPDATE episode_copies SET file_ids = ?, " +
+        "size_bytes = COALESCE(?, size_bytes), quality = COALESCE(?, quality), " +
+        "verified_at = COALESCE(?, verified_at), file_status = 'present' " +
+        "WHERE tracked_season_id = ? AND episode_code = ? AND storage_id = ? " +
+        "AND json_array_length(file_ids) = 0 " +
+        "AND COALESCE(file_status, 'present') <> 'missing_on_drive'",
+    );
+    let updated = 0;
+    const tx = this.db.transaction(() => {
+      for (const copy of copies) {
+        if (copy.fileIds.length === 0) continue;
+        const res = stmt.run(
+          JSON.stringify(copy.fileIds),
+          copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null,
+          copy.quality,
+          copy.verifiedAt ?? copy.recordedAt,
+          copy.trackedSeasonId,
+          copy.episodeCode,
+          copy.storageId,
+        );
+        updated += Number(res.changes ?? 0);
+      }
+    });
+    tx();
+    return updated;
+  }
+
   async markEpisodeCopyFileMissing(input: {
     trackedSeasonId: string;
     episodeCode: string;

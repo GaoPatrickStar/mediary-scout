@@ -534,6 +534,143 @@ describe("Virtual Emby historical library backfill", () => {
     expect(result.errors[0]).toMatch(/已取消/);
   });
 
+  it("repairs obtained episodes whose episode_copies row has no file_ids, without resurrecting tombstones", async () => {
+    const repo = createSqliteWorkflowRepository({ path: ":memory:" });
+    await repo.upsertConnectedStorage(makeStorage({ id: "cs_quark", provider: "quark" }));
+
+    await repo.saveWorkflowRunSnapshot({
+      accountId: "acct_default",
+      connectedStorageId: "cs_quark",
+      title: {
+        id: "mt_fanren",
+        tmdbId: 106449,
+        type: "tv",
+        title: "凡人修仙传",
+        originalTitle: "A Record of a Mortal's Journey to Immortality",
+        year: 2025,
+        aliases: [],
+      },
+      season: {
+        id: "ts_fanren_s1",
+        mediaTitleId: "mt_fanren",
+        seasonNumber: 1,
+        totalEpisodes: 4,
+        latestAiredEpisode: 4,
+        latestAiredSource: "metadata",
+        status: "active",
+        qualityPreference: "4K",
+        storageDirectoryId: "dir_fanren_s1",
+      },
+      workflowRun: {
+        id: "run_fanren",
+        kind: "type2_init",
+        status: "succeeded",
+        trackedSeasonId: "ts_fanren_s1",
+        startedAt: "2026-12-18T01:40:00.000Z",
+        finishedAt: "2026-12-18T01:43:00.000Z",
+        auditEvents: [],
+      },
+      episodes: ["S01E01", "S01E02", "S01E03", "S01E04"].map((code) => ({
+        trackedSeasonId: "ts_fanren_s1",
+        episodeCode: code,
+        airStatus: "aired" as const,
+        obtained: true,
+        verifiedFileIds: [],
+        metadataStatus: "confirmed" as const,
+        title: code,
+        airDate: "2025-01-01",
+      })),
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+    });
+
+    // The truncated-listing damage: E01 & E02 were recorded with NO file pointers,
+    // E03 already has one (must not be rewritten), E04 is a user-deleted tombstone
+    // (must NOT be resurrected even though the file is back in the listing).
+    await repo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: "ts_fanren_s1",
+        episodeCode: "S01E01",
+        storageId: "cs_quark",
+        fileIds: [],
+        sizeBytes: null,
+        quality: "4K",
+        runId: "run_fanren",
+        recordedAt: "2026-12-18T01:43:00.000Z",
+        fileStatus: "present",
+      },
+      {
+        trackedSeasonId: "ts_fanren_s1",
+        episodeCode: "S01E02",
+        storageId: "cs_quark",
+        fileIds: [],
+        sizeBytes: null,
+        quality: "4K",
+        runId: "run_fanren",
+        recordedAt: "2026-12-18T01:43:00.000Z",
+        fileStatus: "present",
+      },
+      {
+        trackedSeasonId: "ts_fanren_s1",
+        episodeCode: "S01E03",
+        storageId: "cs_quark",
+        fileIds: ["fid_e03_original"],
+        sizeBytes: 900_000_000,
+        quality: "4K",
+        runId: "run_fanren",
+        recordedAt: "2026-12-18T01:43:00.000Z",
+        fileStatus: "present",
+      },
+      {
+        trackedSeasonId: "ts_fanren_s1",
+        episodeCode: "S01E04",
+        storageId: "cs_quark",
+        fileIds: ["fid_e04_deleted"],
+        sizeBytes: 900_000_000,
+        quality: "4K",
+        runId: "old_run",
+        recordedAt: "2026-12-10T00:00:00.000Z",
+        fileStatus: "missing_on_drive",
+        verifiedAt: "2026-12-12T00:00:00.000Z",
+      },
+    ]);
+
+    // All four episodes are already marked obtained, so a naive "any episode missing a
+    // row" check would skip this season entirely — the pointer-less rows must be found.
+    const executor = makeFakeExecutor({
+      dir_fanren_s1: [
+        makeFile("fid_e01", "凡人修仙传 S01E01.mkv", 1_900_000_000, "dir_fanren_s1", "S01E01"),
+        makeFile("fid_e02", "凡人修仙传 S01E02.mkv", 1_950_000_000, "dir_fanren_s1", "S01E02"),
+        makeFile("fid_e03_new", "凡人修仙传 S01E03.mkv", 1_990_000_000, "dir_fanren_s1", "S01E03"),
+        makeFile("fid_e04_reappeared", "凡人修仙传 S01E04.mkv", 1_970_000_000, "dir_fanren_s1", "S01E04"),
+      ],
+    });
+
+    const result = await backfillVirtualEmbyCopies({
+      repository: repo,
+      accountId: "acct_default",
+      perDriveDelayMs: 0,
+      now: () => new Date("2026-12-18T03:00:00.000Z"),
+      createExecutor: () => executor,
+    });
+
+    expect(result.totalSeasons).toBe(1);
+    expect(result.indexedEpisodes).toBe(2); // E01 + E02 repaired
+    expect(result.failedSeasons).toBe(0);
+
+    const byCode = new Map((await repo.listEpisodeCopies("ts_fanren_s1")).map((c) => [c.episodeCode, c]));
+    expect(byCode.get("S01E01")?.fileIds).toEqual(["fid_e01"]);
+    expect(byCode.get("S01E01")?.sizeBytes).toBe(1_900_000_000);
+    expect(byCode.get("S01E02")?.fileIds).toEqual(["fid_e02"]);
+    // Already-pointed row is untouched by a re-listing.
+    expect(byCode.get("S01E03")?.fileIds).toEqual(["fid_e03_original"]);
+    // Tombstone survives — the file being back on the drive does not undo a user delete.
+    expect(byCode.get("S01E04")?.fileStatus).toBe("missing_on_drive");
+    expect(byCode.get("S01E04")?.fileIds).toEqual(["fid_e04_deleted"]);
+  });
+
   it("enforces identical insertEpisodeCopiesIfAbsent and compareAndSetAccountSetting semantics across InMemory and SQLite repositories", async () => {
     const engines: Array<{ name: string; create: () => WorkflowRepository }> = [
       { name: "in-memory", create: () => new InMemoryWorkflowRepository() },

@@ -34,6 +34,10 @@ const DEFAULT_MIN_VIDEO_SIZE_BYTES = 10 * 1024 * 1024;
  *  the observed lag without stalling a run on a genuinely broken drive. */
 const NAME_CONFLICT_RETRIES = 6;
 const NAME_CONFLICT_RETRY_DELAY_MS = 400;
+/** Entries per `share/save` call. A whole-season share can list hundreds of files
+ *  once `listShareDetail` stitches pages; one oversized fid_list is rejected outright,
+ *  so saves go out in bounded batches (each task polled before the next batch). */
+const SAVE_SHARE_BATCH_SIZE = 100;
 
 const DEFAULT_VIDEO_EXTENSIONS = [
   ".mp4",
@@ -205,19 +209,28 @@ export class QuarkStorageExecutor implements StorageExecutor {
       const passcode = stringValue(input.candidate.providerPayload["password"]) || parsed.passcode;
       const stoken = await this.client.getShareToken({ pwd_id: parsed.pwdId, passcode });
       const shareItems = await this.client.listShareDetail({ pwd_id: parsed.pwdId, stoken, pdirFid: "0" });
-      const fidList = shareItems.map((i) => stringValue(i.fid)).filter(Boolean);
-      const fidTokenList = shareItems.map((i) => stringValue(i.share_fid_token)).filter(Boolean);
-      if (fidList.length === 0) {
+      // Pair fid with its own token — two independent maps would silently mis-pair a
+      // share whose entries are not all transferable.
+      const pairs = shareItems
+        .map((i) => ({ fid: stringValue(i.fid), token: stringValue(i.share_fid_token) }))
+        .filter((p) => p.fid && p.token);
+      if (pairs.length === 0) {
         throw new Error(`${this.profile.errorPrefix}_TRANSFER_FAILED: share has no transferable files`);
       }
-      const taskId = await this.client.saveShare({
-        fid_list: fidList,
-        fid_token_list: fidTokenList,
-        to_pdir_fid: safeDirectoryId,
-        pwd_id: parsed.pwdId,
-        stoken,
-      });
-      await this.client.pollTask(taskId);
+      // A whole-season share can now list hundreds of entries (listShareDetail stitches
+      // pages). Save in bounded batches so one oversized fid_list cannot fail the
+      // transfer outright; every batch's task is polled before the next.
+      for (let i = 0; i < pairs.length; i += SAVE_SHARE_BATCH_SIZE) {
+        const batch = pairs.slice(i, i + SAVE_SHARE_BATCH_SIZE);
+        const taskId = await this.client.saveShare({
+          fid_list: batch.map((p) => p.fid),
+          fid_token_list: batch.map((p) => p.token),
+          to_pdir_fid: safeDirectoryId,
+          pwd_id: parsed.pwdId,
+          stoken,
+        });
+        await this.client.pollTask(taskId);
+      }
     } catch (error) {
       // Auth failures must surface so the worker freezes the drive — never absorbed.
       if (isQuarkAuthError(error)) {

@@ -137,6 +137,30 @@ describe("QuarkStorageExecutor", () => {
     expect(attempt.candidateId).toBe("cand_1");
   });
 
+  it("batches a huge share into bounded saveShare calls (a 204-episode share root)", async () => {
+    const items = Array.from({ length: 204 }, (_, i) => ({
+      fid: `sf${i + 1}`,
+      share_fid_token: `tk${i + 1}`,
+      file_name: `${String(i + 1).padStart(3, "0")}.mkv`,
+      dir: false,
+      size: 1_000_000,
+    }));
+    const { client, calls } = makeFakeClient({ share: { items } });
+    const exec = quarkExecutor(client);
+
+    const attempt = await exec.transfer({
+      workflowRunId: "run_big",
+      directoryId: "STAGE",
+      candidate: shareCandidate("https://pan.quark.cn/s/big"),
+    });
+
+    // 204 entries at 100/call → 3 batches, all materialized, each task polled.
+    expect(attempt.status).toBe("succeeded");
+    expect(attempt.materializedFileIds).toHaveLength(204);
+    expect(calls.filter((c) => c.startsWith("saveShare:"))).toHaveLength(3);
+    expect(calls.filter((c) => c === "pollTask")).toHaveLength(3);
+  });
+
   it("transfer fails loud (status failed) on a dead share, never silent success", async () => {
     const { client } = makeFakeClient({ shareTokenError: new Error("QUARK_SHARE_TOKEN_FAILED: code=41006 分享不存在") });
     const exec = quarkExecutor(client);

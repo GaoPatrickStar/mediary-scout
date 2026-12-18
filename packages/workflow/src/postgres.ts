@@ -1825,6 +1825,36 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return inserted;
   }
 
+  async fillEpisodeCopyFileIds(copies: readonly EpisodeCopy[]): Promise<number> {
+    if (copies.length === 0) return 0;
+    await this.ensureSchema();
+    let updated = 0;
+    await this.withTransaction(async (client) => {
+      for (const copy of copies) {
+        if (copy.fileIds.length === 0) continue;
+        const res = await client.query(
+          "UPDATE episode_copies SET file_ids = $4::jsonb, " +
+            "size_bytes = COALESCE($5, size_bytes), quality = COALESCE($6, quality), " +
+            "verified_at = COALESCE($7::text, verified_at), file_status = 'present' " +
+            "WHERE tracked_season_id = $1 AND episode_code = $2 AND storage_id = $3 " +
+            "AND jsonb_array_length(file_ids) = 0 " +
+            "AND COALESCE(file_status, 'present') <> 'missing_on_drive'",
+          [
+            copy.trackedSeasonId,
+            copy.episodeCode,
+            copy.storageId,
+            JSON.stringify(copy.fileIds),
+            copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null,
+            copy.quality,
+            copy.verifiedAt ?? copy.recordedAt,
+          ],
+        );
+        updated += Number(res.rowCount ?? 0);
+      }
+    });
+    return updated;
+  }
+
   async markEpisodeCopyFileMissing(input: {
     trackedSeasonId: string;
     episodeCode: string;

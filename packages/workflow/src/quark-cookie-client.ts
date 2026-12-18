@@ -95,7 +95,15 @@ export const UC_PROFILE: CloudDriveProfile = {
   shareHostPattern: SHARE_HOST(/drive\.uc\.cn\/s\/([0-9a-zA-Z]+)(?:[?#]([^#]*))?/),
 };
 
+/** `file/sort` page size. Quark's own web client uses 50 — a directory with more
+ *  entries MUST be stitched across pages (see `listItems`). */
 const DEFAULT_LIST_PAGE_SIZE = 50;
+/** Stitch pages up to this many entries, then fail loud (`QUARK_LIST_TOO_LARGE`).
+ *  A 204-episode season pack is 5 pages; 5000 leaves a wide margin while still
+ *  stopping a pathological root directory from paging forever. */
+const DEFAULT_MAX_LIST_TOTAL = 5000;
+/** Gentle pacing between page fetches (逆鳞 — same reason as 115's). */
+const DEFAULT_LIST_PAGE_DELAY_MS = 250;
 const DEFAULT_POLL_ATTEMPTS = 12;
 const DEFAULT_POLL_DELAY_MS = 800;
 const DEFAULT_HTTP_TIMEOUT_MS = 20_000;
@@ -134,6 +142,12 @@ export interface QuarkCookieClientOptions {
   sleep?: (ms: number) => Promise<void>;
   pollAttempts?: number;
   pollDelayMs?: number;
+  /** Page size for `file/sort` (default 50 — Quark's own web client value). */
+  listPageSize?: number;
+  /** Stitch pages up to this many entries; beyond it, fail loud (default 5000). */
+  maxListTotal?: number;
+  /** Delay between page fetches (逆鳞 spacing); 0 in tests (default 250ms). */
+  listPageDelayMs?: number;
 }
 
 /** A directory listing entry (file/sort). `dir:true` = directory. */
@@ -185,6 +199,9 @@ export class QuarkCookieClient {
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly pollAttempts: number;
   private readonly pollDelayMs: number;
+  private readonly listPageSize: number;
+  private readonly maxListTotal: number;
+  private readonly listPageDelayMs: number;
 
   constructor(options: QuarkCookieClientOptions) {
     const cookie = normalizeCookie(options.cookie);
@@ -203,19 +220,69 @@ export class QuarkCookieClient {
     this.sleepFn = options.sleep ?? sleep;
     this.pollAttempts = options.pollAttempts ?? DEFAULT_POLL_ATTEMPTS;
     this.pollDelayMs = options.pollDelayMs ?? DEFAULT_POLL_DELAY_MS;
+    this.listPageSize = options.listPageSize ?? DEFAULT_LIST_PAGE_SIZE;
+    this.maxListTotal = options.maxListTotal ?? DEFAULT_MAX_LIST_TOTAL;
+    this.listPageDelayMs = options.listPageDelayMs ?? DEFAULT_LIST_PAGE_DELAY_MS;
   }
 
-  /** Immediate children of a directory (file/sort, one page; size covers a media leaf). */
-  async listItems(input: { directoryId: string; page?: number; size?: number }): Promise<QuarkItem[]> {
+  /** ALL immediate children of a directory (file/sort, stitched across pages).
+   *
+   *  Quark's `file/sort` returns at most `_size` entries per call (50 by default),
+   *  so a 204-episode season pack needs 5 calls. Stopping at the first page is
+   *  silent data loss: `listVideoFiles` would only ever see 50 files, and
+   *  `episode_copies` would get file_ids for 50 of 204 episodes with no error
+   *  anywhere (observed live 2026-12-18 on 凡人修仙传 S01).
+   *
+   *  `maxListTotal` fails loud rather than paging forever; `page`/`size` remain
+   *  for callers that genuinely want a single page. */
+  async listItems(input: {
+    directoryId: string;
+    page?: number;
+    size?: number;
+    /** Caller-requested truncation: stop after this many entries, no error.
+     *  Omit to stitch the WHOLE directory (the default, and what every executor
+     *  call site needs). */
+    maxItems?: number;
+  }): Promise<QuarkItem[]> {
+    const size = input.size ?? this.listPageSize;
+    const firstPage = input.page ?? 1;
+    const items: QuarkItem[] = [];
+    for (let page = firstPage; ; page += 1) {
+      if (page > firstPage && this.listPageDelayMs > 0) {
+        await this.sleepFn(this.listPageDelayMs);
+      }
+      const { items: pageItems, total } = await this.listItemsPage(input.directoryId, page, size);
+      items.push(...pageItems);
+      // A short page is the end of the directory (a lying total cannot loop us forever).
+      if (pageItems.length < size) break;
+      if (input.maxItems !== undefined && items.length >= input.maxItems) break;
+      if (Number.isFinite(total) && items.length >= total) break;
+      if (items.length >= this.maxListTotal) {
+        throw new Error(
+          `${this.errCode("LIST_TOO_LARGE")}: pdir_fid=${input.directoryId}; ` +
+            `total=${Number.isFinite(total) ? total : "?"}; limit=${this.maxListTotal}`,
+        );
+      }
+    }
+    return items;
+  }
+
+  /** One `file/sort` page plus the directory's advertised total. */
+  private async listItemsPage(
+    directoryId: string,
+    page: number,
+    size: number,
+  ): Promise<{ items: QuarkItem[]; total: number }> {
     const response = await this.getJson("/1/clouddrive/file/sort", [
-      ["pdir_fid", input.directoryId],
-      ["_page", String(input.page ?? 1)],
-      ["_size", String(input.size ?? DEFAULT_LIST_PAGE_SIZE)],
+      ["pdir_fid", directoryId],
+      ["_page", String(page)],
+      ["_size", String(size)],
       ["_fetch_total", "1"],
       ["_sort", "file_type:asc,updated_at:desc"],
     ]);
     const data = unwrap(response, this.errCode("LIST_ITEMS_FAILED"));
-    return listFrom(data);
+    const total = numberValue(recordValue(recordValue(response, "metadata"), "_total"));
+    return { items: listFrom(data), total };
   }
 
   /** A single file/directory's identity incl. its immediate parent (pdir_fid).
@@ -261,28 +328,51 @@ export class QuarkCookieClient {
     return stoken;
   }
 
-  /** Step 2: list the files inside a share (each carries share_fid_token for save). */
+  /** Step 2: list the files inside a share (each carries share_fid_token for save).
+   *  Stitched across pages exactly like `listItems` — a share whose root holds more
+   *  than 50 episodes would otherwise only ever transfer its first page. */
   async listShareDetail(input: {
     pwd_id: string;
     stoken: string;
     pdirFid?: string;
     page?: number;
     size?: number;
+    maxItems?: number;
   }): Promise<QuarkShareItem[]> {
-    const response = await this.getJson("/1/clouddrive/share/sharepage/detail", [
-      ["pwd_id", input.pwd_id],
-      ["stoken", input.stoken],
-      ["pdir_fid", input.pdirFid ?? "0"],
-      ["force", "0"],
-      ["_page", String(input.page ?? 1)],
-      ["_size", String(input.size ?? DEFAULT_LIST_PAGE_SIZE)],
-      ["_fetch_banner", "0"],
-      ["_fetch_share", "0"],
-      ["_fetch_total", "1"],
-      ["_sort", "file_type:asc,updated_at:desc"],
-    ]);
-    const data = unwrap(response, this.errCode("SHARE_DETAIL_FAILED"));
-    return listFrom(data) as QuarkShareItem[];
+    const size = input.size ?? this.listPageSize;
+    const firstPage = input.page ?? 1;
+    const items: QuarkShareItem[] = [];
+    for (let page = firstPage; ; page += 1) {
+      if (page > firstPage && this.listPageDelayMs > 0) {
+        await this.sleepFn(this.listPageDelayMs);
+      }
+      const response = await this.getJson("/1/clouddrive/share/sharepage/detail", [
+        ["pwd_id", input.pwd_id],
+        ["stoken", input.stoken],
+        ["pdir_fid", input.pdirFid ?? "0"],
+        ["force", "0"],
+        ["_page", String(page)],
+        ["_size", String(size)],
+        ["_fetch_banner", "0"],
+        ["_fetch_share", "0"],
+        ["_fetch_total", "1"],
+        ["_sort", "file_type:asc,updated_at:desc"],
+      ]);
+      const data = unwrap(response, this.errCode("SHARE_DETAIL_FAILED"));
+      const pageItems = listFrom(data) as QuarkShareItem[];
+      items.push(...pageItems);
+      if (pageItems.length < size) break;
+      const total = numberValue(recordValue(recordValue(response, "metadata"), "_total"));
+      if (input.maxItems !== undefined && items.length >= input.maxItems) break;
+      if (Number.isFinite(total) && items.length >= total) break;
+      if (items.length >= this.maxListTotal) {
+        throw new Error(
+          `${this.errCode("LIST_TOO_LARGE")}: share=${input.pwd_id}; ` +
+            `total=${Number.isFinite(total) ? total : "?"}; limit=${this.maxListTotal}`,
+        );
+      }
+    }
+    return items;
   }
 
   /** Step 3: save selected share files into a destination directory; returns task_id. */

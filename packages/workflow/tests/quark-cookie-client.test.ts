@@ -47,6 +47,124 @@ describe("QuarkCookieClient", () => {
     expect(requests[0]?.headers["Cookie"]).toBe("__uid=u");
   });
 
+  it("stitches file/sort pages: a 204-entry directory is not truncated at 50", async () => {
+    const requests: RecordedRequest[] = [];
+    const total = 204;
+    const all = Array.from({ length: total }, (_, i) => ({
+      fid: `f${i + 1}`,
+      file_name: `${String(i + 1).padStart(3, "0")}.mkv`,
+      dir: false,
+      size: 1000,
+    }));
+    const client = new QuarkCookieClient({
+      cookie: "__uid=u",
+      sleep: async () => {},
+      fetchJson: record(requests, async (url) => {
+        const page = Number(new URL(url).searchParams.get("_page"));
+        const size = Number(new URL(url).searchParams.get("_size"));
+        return {
+          code: 0,
+          data: { list: all.slice((page - 1) * size, page * size) },
+          metadata: { _page: page, _size: size, _count: size, _total: total },
+        };
+      }),
+    });
+
+    const items = await client.listItems({ directoryId: "d1" });
+
+    expect(items).toHaveLength(total);
+    expect(items[0]?.fid).toBe("f1");
+    expect(items.at(-1)?.fid).toBe(`f${total}`);
+    // 50/page → 5 pages, and every page was asked for explicitly.
+    expect(requests).toHaveLength(5);
+    expect(requests.map((r) => new URL(r.url).searchParams.get("_page"))).toEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+    ]);
+  });
+
+  it("stops on a short page even when metadata._total lies", async () => {
+    const requests: RecordedRequest[] = [];
+    const client = new QuarkCookieClient({
+      cookie: "__uid=u",
+      sleep: async () => {},
+      fetchJson: record(requests, async () => ({
+        code: 0,
+        // Page 1 is short (2 of 50) — the directory ends here no matter what _total says.
+        data: { list: [{ fid: "a" }, { fid: "b" }] },
+        metadata: { _total: 999 },
+      })),
+    });
+
+    await expect(client.listItems({ directoryId: "d1" })).resolves.toHaveLength(2);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("fails loud instead of paging forever past maxListTotal", async () => {
+    const client = new QuarkCookieClient({
+      cookie: "__uid=u",
+      sleep: async () => {},
+      listPageSize: 2,
+      maxListTotal: 4,
+      fetchJson: async () => ({
+        code: 0,
+        data: { list: [{ fid: "a" }, { fid: "b" }] },
+        metadata: { _total: 1000 },
+      }),
+    });
+
+    await expect(client.listItems({ directoryId: "d1" })).rejects.toThrow(/QUARK_LIST_TOO_LARGE/);
+  });
+
+  it("maxItems truncates on request without erroring (cheap cookie probe)", async () => {
+    const requests: RecordedRequest[] = [];
+    const client = new QuarkCookieClient({
+      cookie: "__uid=u",
+      sleep: async () => {},
+      listPageSize: 2,
+      fetchJson: record(requests, async () => ({
+        code: 0,
+        data: { list: [{ fid: "a" }, { fid: "b" }] },
+        metadata: { _total: 1000 },
+      })),
+    });
+
+    await expect(client.listItems({ directoryId: "d1", maxItems: 1 })).resolves.toHaveLength(2);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("stitches share detail pages too — a 100-episode share root transfers whole", async () => {
+    const requests: RecordedRequest[] = [];
+    const total = 100;
+    const all = Array.from({ length: total }, (_, i) => ({
+      fid: `sf${i + 1}`,
+      share_fid_token: `t${i + 1}`,
+      file_name: `E${i + 1}.mkv`,
+      dir: false,
+      size: 10,
+    }));
+    const client = new QuarkCookieClient({
+      cookie: "__uid=u",
+      sleep: async () => {},
+      fetchJson: record(requests, async (url) => {
+        const page = Number(new URL(url).searchParams.get("_page"));
+        const size = Number(new URL(url).searchParams.get("_size"));
+        return {
+          code: 0,
+          data: { list: all.slice((page - 1) * size, page * size) },
+          metadata: { _total: total },
+        };
+      }),
+    });
+
+    const items = await client.listShareDetail({ pwd_id: "p", stoken: "s" });
+    expect(items).toHaveLength(total);
+    expect(requests).toHaveLength(2);
+  });
+
   it("createFolder posts to /file and returns the new fid", async () => {
     const requests: RecordedRequest[] = [];
     const client = new QuarkCookieClient({

@@ -3159,13 +3159,17 @@ async function probeStorageConnection(
     return;
   }
   if (provider === "quark") {
-    await new QuarkCookieClient({ cookie }).listItems({ directoryId: rootCid ?? "0" });
+    // maxItems:1 守住 cheap-read 契约 —— 验活只需一页,不为存量大账号全量翻页。
+    await new QuarkCookieClient({ cookie }).listItems({ directoryId: rootCid ?? "0", maxItems: 1 });
     return;
   }
   if (provider === "uc") {
     // Same family client, UC profile. A dead cookie throws the family auth error
     // (code 31001) → registry isAuthError freezes the drive.
-    await new QuarkCookieClient({ cookie, profile: UC_PROFILE }).listItems({ directoryId: rootCid ?? "0" });
+    await new QuarkCookieClient({ cookie, profile: UC_PROFILE }).listItems({
+      directoryId: rootCid ?? "0",
+      maxItems: 1,
+    });
     return;
   }
   if (provider === "pan115") {

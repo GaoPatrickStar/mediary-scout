@@ -66,6 +66,10 @@ interface CandidateSeason {
   /** Episode codes that already have ANY `episode_copies` row (present OR missing_on_drive)
    *  on `(state.season.id, storage.id)`. Never overwritten or resurrected. */
   existingCodes: Set<string>;
+  /** Episode codes whose row exists but carries NO `file_ids` — a listing truncated by a
+   *  paged drive API leaves these marked obtained but unplayable. Repairable by
+   *  `fillEpisodeCopyFileIds` (never by a plain insert, which would hit the conflict). */
+  pointerlessCodes: Set<string>;
 }
 
 function selectCandidateSeasons(
@@ -97,6 +101,7 @@ function selectCandidateSeasons(
   // Index existing copies by (trackedSeasonId, storageId) -> Set<episodeCode>
   // Note: includes BOTH `present` and `missing_on_drive` rows so tombstones are never resurrected.
   const existingCodesBySeasonStorage = new Map<string, Set<string>>();
+  const pointerlessBySeasonStorage = new Map<string, Set<string>>();
   for (const copy of existingCopies) {
     const key = `${copy.trackedSeasonId}::${copy.storageId}`;
     let set = existingCodesBySeasonStorage.get(key);
@@ -105,24 +110,35 @@ function selectCandidateSeasons(
       existingCodesBySeasonStorage.set(key, set);
     }
     set.add(copy.episodeCode);
+    if (copy.fileIds.length === 0 && copy.fileStatus !== "missing_on_drive") {
+      let pointers = pointerlessBySeasonStorage.get(key);
+      if (!pointers) {
+        pointers = new Set<string>();
+        pointerlessBySeasonStorage.set(key, pointers);
+      }
+      pointers.add(copy.episodeCode);
+    }
   }
 
   const candidates: CandidateSeason[] = [];
   for (const { state, storage } of eligible) {
-    const existingCodes =
-      existingCodesBySeasonStorage.get(`${state.season.id}::${storage.id}`) ?? new Set<string>();
+    const key = `${state.season.id}::${storage.id}`;
+    const existingCodes = existingCodesBySeasonStorage.get(key) ?? new Set<string>();
+    const pointerlessCodes = pointerlessBySeasonStorage.get(key) ?? new Set<string>();
     if (state.title.type === "movie") {
       // Movie needs backfill only when this (season, storage) has NO episode_copies row at all.
       if (existingCodes.size === 0) {
-        candidates.push({ state, storage, existingCodes });
+        candidates.push({ state, storage, existingCodes, pointerlessCodes });
       }
       continue;
     }
+    // An obtained episode with no row at all, or with a row that has no file pointers,
+    // both need this drive's directory listed.
     const hasUnindexedObtained = state.episodes.some(
-      (ep) => ep.obtained && !existingCodes.has(ep.episodeCode),
+      (ep) => ep.obtained && (!existingCodes.has(ep.episodeCode) || pointerlessCodes.has(ep.episodeCode)),
     );
     if (hasUnindexedObtained) {
-      candidates.push({ state, storage, existingCodes });
+      candidates.push({ state, storage, existingCodes, pointerlessCodes });
     }
   }
   return candidates;
@@ -230,7 +246,7 @@ function buildCopiesFromDirectoryListing(
   nowIso: string,
 ): EpisodeCopy[] {
   if (videoFiles.length === 0) return [];
-  const { state, storage, existingCodes } = candidate;
+  const { state, storage, existingCodes, pointerlessCodes } = candidate;
   const quality = state.season.qualityPreference?.trim() || null;
 
   if (state.title.type === "movie") {
@@ -268,7 +284,10 @@ function buildCopiesFromDirectoryListing(
     if (!vf.id || !vf.name?.trim() || isExtraOrTrailerFileName(vf.name)) continue;
     const code = inferSeasonFileEpisodeCode(vf.name, state.season.seasonNumber, vf.episodeCode);
     if (!code) continue;
-    if (!obtainedCodes.has(code) || existingCodes.has(code)) continue;
+    if (!obtainedCodes.has(code)) continue;
+    // A row that already HAS pointers is final; a pointer-less row is repairable, so
+    // listing it again fills it in instead of silently keeping an unplayable episode.
+    if (existingCodes.has(code) && !pointerlessCodes.has(code)) continue;
     let bucket = filesByCode.get(code);
     if (!bucket) {
       bucket = [];
@@ -421,12 +440,20 @@ export async function backfillVirtualEmbyCopies(input: {
           const nowIso = nowFn().toISOString();
           const newCopies = buildCopiesFromDirectoryListing(candidate, videoFiles, nowIso);
           if (newCopies.length > 0) {
+            // Two disjoint repairs: rows that did not exist yet are inserted; rows that
+            // existed but had no file pointers (a truncated listing wrote them that way)
+            // get their pointers filled in. Neither path can touch a tombstone or a row
+            // that already has pointers.
             const inserted = await input.repository.insertEpisodeCopiesIfAbsent(newCopies);
-            if (inserted > 0) {
+            const filled = input.repository.fillEpisodeCopyFileIds
+              ? await input.repository.fillEpisodeCopyFileIds(newCopies)
+              : 0;
+            const repaired = inserted + filled;
+            if (repaired > 0) {
               progress.indexedSeasons += 1;
-              progress.indexedEpisodes += inserted;
+              progress.indexedEpisodes += repaired;
             }
-            // If inserted === 0 on a non-empty listing, another concurrent writer already
+            // If both counts are 0 on a non-empty listing, another concurrent writer already
             // persisted those rows — do NOT misclassify as an empty directory.
           } else {
             progress.skippedEmptySeasons += 1;
