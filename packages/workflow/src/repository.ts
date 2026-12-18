@@ -265,6 +265,62 @@ export type WorkflowRunReservationResult =
       status: "not_tracked";
     };
 
+/** One season's on-drive deletion snapshot for an untrack that also removes cloud files. */
+export interface UntrackDeletionSeasonSnapshot {
+  seasonNumber: number;
+  /** Season directory recorded in `tracked_seasons.storageDirectoryId` (may be empty). */
+  storageDirectoryId: string;
+  /** File ids recorded in `episode_copies` for this (season, drive). */
+  fileIds: string[];
+}
+
+/** What to remove on the drive after `untrackTitle` commits (only built when the caller
+ *  asked for cloud deletion). The DB rows are already gone when this is returned. */
+export interface UntrackDeletionSnapshot {
+  title: { id: string; title: string; year: number | null; tmdbId: number; type: MediaType };
+  /** true = whole work (movie / whole show) → remove the work directory;
+   *  false = single season → remove only that season's directory. */
+  wholeTitle: boolean;
+  seasons: UntrackDeletionSeasonSnapshot[];
+}
+
+export interface UntrackTitleOptions {
+  /** Also delete the drive's files after the DB rows are committed (default false). */
+  deleteCloudFiles?: boolean;
+}
+
+export interface UntrackTitleResult {
+  status: "untracked" | "not_found" | "in_flight";
+  removedSeasons: number;
+  /** Present only when `deleteCloudFiles` was requested and the untrack went through. */
+  deletion?: UntrackDeletionSnapshot;
+}
+
+/** Build the deletion snapshot for an untrack from the target season states. */
+export function buildUntrackDeletionSnapshot(input: {
+  states: ReadonlyArray<{ title: MediaTitle; season: TrackedSeason }>;
+  seasonNumber: number | undefined;
+  mediaKind: "movie" | "tv";
+  fileIdsBySeasonId: (seasonId: string) => readonly string[];
+}): UntrackDeletionSnapshot {
+  const first = input.states[0]!;
+  return {
+    title: {
+      id: first.title.id,
+      title: first.title.title,
+      year: typeof first.title.year === "number" ? first.title.year : null,
+      tmdbId: first.title.tmdbId,
+      type: first.title.type,
+    },
+    wholeTitle: input.mediaKind === "movie" || input.seasonNumber === undefined,
+    seasons: input.states.map((state) => ({
+      seasonNumber: state.season.seasonNumber,
+      storageDirectoryId: state.season.storageDirectoryId ?? "",
+      fileIds: [...input.fileIdsBySeasonId(state.season.id)],
+    })),
+  };
+}
+
 export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, UserRequestStore {
   saveWorkflowRunSnapshot(
     input: PersistWorkflowRunSnapshotInput & {
@@ -369,7 +425,8 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     scope: WorkflowScope,
     mediaKind: "movie" | "tv",
     seasonNumber?: number,
-  ): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }>;
+    options?: UntrackTitleOptions,
+  ): Promise<UntrackTitleResult>;
   /** Manual retry of a terminally `failed` run: reset it to immediately-claimable
    *  queued (counters cleared) so the worker re-runs it. Refuses (not_retriable)
    *  for any non-failed run. */
@@ -2016,7 +2073,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     scope: WorkflowScope,
     mediaKind: "movie" | "tv",
     seasonNumber?: number,
-  ): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
+    options?: UntrackTitleOptions,
+  ): Promise<UntrackTitleResult> {
     // Enumerate this drive's target seasons for the title (latest-by-season dedup).
     // Match mediaKind too: TMDB movie/tv id namespaces collide (movie 278 ≠ tv 278),
     // so filtering by numeric tmdbId alone would untrack the wrong title. "tv"
@@ -2043,7 +2101,9 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
         targetSeasonIds.has(snapshot.season.id) &&
         scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId) &&
         snapshot.workflowRun.status === "running" &&
-        snapshot.workflowRun.kind !== "staging_recovery",
+        // A staging_recovery moves staging files into the season dir; deleting the dir
+        // under it would race, so it only blocks when cloud deletion was requested.
+        (snapshot.workflowRun.kind !== "staging_recovery" || options?.deleteCloudFiles === true),
     );
     // …and a queued or running replace_request of the work, whichever season it is recorded
     // on: it covers every season tracked when it starts and writes a record for each when it
@@ -2061,6 +2121,20 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       return { status: "in_flight", removedSeasons: 0 };
     }
 
+    // Deletion snapshot (only when cloud deletion was asked for): taken BEFORE the rows
+    // are removed — the DB is committed first, the drive is deleted afterwards.
+    const deletion = options?.deleteCloudFiles
+      ? buildUntrackDeletionSnapshot({
+          states,
+          seasonNumber,
+          mediaKind,
+          fileIdsBySeasonId: (seasonId) =>
+            Array.from(this.episodeCopies.values())
+              .filter((copy) => copy.trackedSeasonId === seasonId && copy.storageId === storageValue)
+              .flatMap((copy) => copy.fileIds),
+        })
+      : undefined;
+
     // Delete this drive's runs for these seasons + their episode buckets. InMemory
     // has no separate title table (title is embedded in the snapshot), so there is
     // no global title row to clean up.
@@ -2075,6 +2149,13 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     }
     for (const seasonId of targetSeasonIds) {
       this.episodesBySeason.delete(seasonScopeKey(seasonId, storageValue));
+      // Per-copy inventory rows belong to the season too (no zombie copies left in the
+      // unified cross-drive view after untracking one drive's season).
+      for (const [key, copy] of Array.from(this.episodeCopies.entries())) {
+        if (copy.trackedSeasonId === seasonId && copy.storageId === storageValue) {
+          this.episodeCopies.delete(key);
+        }
+      }
     }
 
     // Clean up this work's pending user-request state too, so it doesn't come
@@ -2103,7 +2184,11 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       }
     }
 
-    return { status: "untracked", removedSeasons: targetSeasonIds.size };
+    return {
+      status: "untracked",
+      removedSeasons: targetSeasonIds.size,
+      ...(deletion ? { deletion } : {}),
+    };
   }
 
   async retryFailedWorkflowRun(

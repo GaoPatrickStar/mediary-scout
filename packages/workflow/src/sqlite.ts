@@ -103,6 +103,10 @@ import {
   findStagingRecoveryIn,
   withDerivedEpisodeSummaries,
   workflowSnapshotFromReservation,
+  buildUntrackDeletionSnapshot,
+  type UntrackDeletionSnapshot,
+  type UntrackTitleOptions,
+  type UntrackTitleResult,
 } from "./repository.js";
 import type {
   PersistedWorkflowRunSnapshot,
@@ -1101,19 +1105,34 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     this.db
       .prepare("DELETE FROM episode_states WHERE tracked_season_id = ? AND connected_storage_id = ?")
       .run(seasonId, storageValue);
+    // Per-copy inventory rows go with the season (no zombie copies in the unified view).
+    this.db
+      .prepare("DELETE FROM episode_copies WHERE tracked_season_id = ? AND storage_id = ?")
+      .run(seasonId, storageValue);
     const seasonRow = this.db
       .prepare("SELECT payload FROM tracked_seasons WHERE id = ? AND connected_storage_id = ?")
       .get(seasonId, storageValue) as { payload: string } | undefined;
+    const season = seasonRow ? (JSON.parse(seasonRow.payload) as TrackedSeason) : undefined;
     this.db
       .prepare("DELETE FROM tracked_seasons WHERE id = ? AND connected_storage_id = ?")
       .run(seasonId, storageValue);
-    if (seasonRow) {
-      const season = JSON.parse(seasonRow.payload) as TrackedSeason;
+    if (season) {
       const sibling = this.db
         .prepare("SELECT 1 FROM tracked_seasons WHERE media_title_id = ? LIMIT 1")
         .get(season.mediaTitleId);
       if (!sibling) {
+        const titleRow = this.db
+          .prepare("SELECT payload FROM media_titles WHERE id = ?")
+          .get(season.mediaTitleId) as { payload: string } | undefined;
         this.db.prepare("DELETE FROM media_titles WHERE id = ?").run(season.mediaTitleId);
+        if (titleRow) {
+          const title = JSON.parse(titleRow.payload) as MediaTitle;
+          this.db
+            .prepare(
+              "DELETE FROM local_subtitles WHERE tmdb_id = ? AND media_type = ? AND season_number = ?",
+            )
+            .run(title.tmdbId, title.type, season.seasonNumber);
+        }
       }
     }
   }
@@ -1123,7 +1142,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     scope: WorkflowScope,
     mediaKind: "movie" | "tv",
     seasonNumber?: number,
-  ): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
+    options?: UntrackTitleOptions,
+  ): Promise<UntrackTitleResult> {
     // Enumerate this drive's target seasons for the title (reuse scoped read).
     // Match mediaKind too: TMDB movie/tv id namespaces collide (movie 278 ≠ tv 278),
     // so filtering by numeric tmdbId alone would untrack the wrong title. "tv"
@@ -1144,13 +1164,15 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const drive = userMessageDrive(scope.connectedStorageId);
     const titleKey = states[0]!.title.id;
 
-    return this.db.transaction(
-      (): { status: "untracked" | "not_found" | "in_flight"; removedSeasons: number } => {
+    return this.db.transaction((): UntrackTitleResult => {
         // In-flight guard: a running run on any target season → refuse, delete nothing.
-        // A staging_recovery is hidden and cannot be cancelled, so it does not count.
+        // A staging_recovery is hidden and cannot be cancelled, so it does not count —
+        // unless cloud files are being deleted too (it moves staging files into the dir).
         const hasRunning = targetSeasonIds.some((seasonId) =>
           this.selectWorkflowRuns(seasonId, storageValue).some(
-            (run) => run.status === "running" && run.kind !== "staging_recovery",
+            (run) =>
+              run.status === "running" &&
+              (run.kind !== "staging_recovery" || options?.deleteCloudFiles === true),
           ),
         );
         // …and a queued or running replace_request of the work, whichever season it is
@@ -1163,6 +1185,34 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         );
         if (hasRunning || replaceActive) {
           return { status: "in_flight" as const, removedSeasons: 0 };
+        }
+        // Deletion snapshot (only when cloud deletion was asked for): taken BEFORE the
+        // rows are removed — the DB commits first, the drive is deleted afterwards.
+        let deletion: UntrackDeletionSnapshot | undefined;
+        if (options?.deleteCloudFiles) {
+          const fileIdsBySeason = new Map<string, string[]>();
+          for (const seasonId of targetSeasonIds) {
+            const rows = this.db
+              .prepare(
+                "SELECT file_ids FROM episode_copies WHERE tracked_season_id = ? AND storage_id = ?",
+              )
+              .all(seasonId, storageValue) as Array<{ file_ids: string }>;
+            const ids: string[] = [];
+            for (const row of rows) {
+              try {
+                ids.push(...(JSON.parse(row.file_ids) as string[]));
+              } catch {
+                /* malformed row — ignore */
+              }
+            }
+            fileIdsBySeason.set(seasonId, ids);
+          }
+          deletion = buildUntrackDeletionSnapshot({
+            states,
+            seasonNumber,
+            mediaKind,
+            fileIdsBySeasonId: (seasonId) => fileIdsBySeason.get(seasonId) ?? [],
+          });
         }
         // For each season: delete all run children + runs, then tear down the season.
         for (const seasonId of targetSeasonIds) {
@@ -1214,7 +1264,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
             .run(accountId, drive, titleKey, seasonPrefix);
         }
 
-        return { status: "untracked" as const, removedSeasons: targetSeasonIds.length };
+        return {
+          status: "untracked" as const,
+          removedSeasons: targetSeasonIds.length,
+          ...(deletion ? { deletion } : {}),
+        };
       },
     )();
   }

@@ -3729,6 +3729,19 @@ select.setting-control {
   font-size: 12px;
   color: rgba(255, 255, 255, 0.55);
 }
+.untrack-delete-option {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.75);
+  cursor: pointer;
+  user-select: none;
+}
+.untrack-delete-option input {
+  accent-color: #e5484d;
+  cursor: pointer;
+}
 .season-untrack-row {
   margin-top: 12px;
   display: flex;

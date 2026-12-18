@@ -197,6 +197,78 @@ describe("untrackTitle (InMemory)", () => {
     expect(result).toEqual({ status: "not_found", removedSeasons: 0 });
   });
 
+  it("取消追踪同时清掉该盘的 episode_copies（不留僵尸副本）", async () => {
+    const repo = await seed([
+      tvSnapshot({ tmdbId: 100, seasonNumber: 1, storageId: STORAGE_A }),
+      tvSnapshot({ tmdbId: 100, seasonNumber: 1, storageId: STORAGE_B }),
+    ]);
+    await repo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: "tmdb_tv_100_s1",
+        episodeCode: "S01E01",
+        storageId: STORAGE_A,
+        fileIds: ["fa1"],
+        sizeBytes: 100,
+        quality: null,
+        runId: "run_seed",
+        recordedAt: "2026-06-21T00:01:00.000Z",
+      },
+      {
+        trackedSeasonId: "tmdb_tv_100_s1",
+        episodeCode: "S01E01",
+        storageId: STORAGE_B,
+        fileIds: ["fb1"],
+        sizeBytes: 100,
+        quality: null,
+        runId: "run_seed",
+        recordedAt: "2026-06-21T00:01:00.000Z",
+      },
+    ]);
+
+    await repo.untrackTitle(100, scope(STORAGE_A), "tv", 1);
+
+    const left = await repo.listEpisodeCopies("tmdb_tv_100_s1");
+    expect(left.map((c) => c.storageId)).toEqual([STORAGE_B]);
+  });
+
+  it("deleteCloudFiles:返回删除快照（整季/整剧粒度 + 目录 id + 文件 id）", async () => {
+    const repo = await seed([
+      tvSnapshot({ tmdbId: 100, seasonNumber: 1, storageId: STORAGE_A }),
+      tvSnapshot({ tmdbId: 100, seasonNumber: 2, storageId: STORAGE_A }),
+    ]);
+    await repo.upsertEpisodeCopies([
+      {
+        trackedSeasonId: "tmdb_tv_100_s1",
+        episodeCode: "S01E01",
+        storageId: STORAGE_A,
+        fileIds: ["fa1", "fa2"],
+        sizeBytes: 100,
+        quality: null,
+        runId: "run_seed",
+        recordedAt: "2026-06-21T00:01:00.000Z",
+      },
+    ]);
+
+    const single = await repo.untrackTitle(100, scope(STORAGE_A), "tv", 1, { deleteCloudFiles: true });
+    expect(single.status).toBe("untracked");
+    expect(single.deletion).toEqual({
+      title: { id: "tmdb_tv_100", title: "Show 100", year: 2026, tmdbId: 100, type: "tv" },
+      wholeTitle: false,
+      seasons: [{ seasonNumber: 1, storageDirectoryId: "dir", fileIds: ["fa1", "fa2"] }],
+    });
+
+    const whole = await repo.untrackTitle(100, scope(STORAGE_A), "tv", undefined, { deleteCloudFiles: true });
+    expect(whole.deletion?.wholeTitle).toBe(true);
+    expect(whole.deletion?.seasons.map((s) => s.seasonNumber)).toEqual([2]);
+  });
+
+  it("deleteCloudFiles:默认不返回删除快照（不勾选 = 行为不变）", async () => {
+    const repo = await seed([tvSnapshot({ tmdbId: 100, seasonNumber: 1, storageId: STORAGE_A })]);
+    const result = await repo.untrackTitle(100, scope(STORAGE_A), "tv");
+    expect(result).toEqual({ status: "untracked", removedSeasons: 1 });
+    expect("deletion" in result).toBe(false);
+  });
+
   it("取消后不再进巡检候选(listAllTrackedSeasonStates 不含)", async () => {
     const repo = await seed([
       tvSnapshot({ tmdbId: 100, seasonNumber: 1, storageId: STORAGE_A, status: "succeeded" }),
