@@ -1,0 +1,1850 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "巡影家庭账号 API",
+    "version": "1.0.0",
+    "description": "冻结稿；实现、静态审查、候选授权与动态验收分别推进。所有成功/错误查询no-store；Markdown为事务及结果语义规范。"
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "paths": {
+    "/api/family/members": {
+      "get": {
+        "operationId": "listFamilyMembers",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createFamilyMember",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Member"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMember"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uri"
+            },
+            "description": "必须是受支持 same-origin，CSRF 校验不靠 Cookie 存在。"
+          }
+        ]
+      }
+    },
+    "/api/family/members/{memberId}": {
+      "patch": {
+        "operationId": "setFamilyMemberStatus",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Member"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetMemberStatus"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "memberId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uri"
+            },
+            "description": "必须是受支持 same-origin，CSRF 校验不靠 Cookie 存在。"
+          }
+        ]
+      }
+    },
+    "/api/family/grants": {
+      "get": {
+        "operationId": "listFamilyGrants",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrantList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "grantFamilyStorage",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MutationResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantRequest"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uri"
+            },
+            "description": "必须是受支持 same-origin，CSRF 校验不靠 Cookie 存在。"
+          }
+        ]
+      }
+    },
+    "/api/family/grants/{grantId}": {
+      "get": {
+        "operationId": "getFamilyGrant",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Grant"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "grantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UUID"
+            }
+          }
+        ]
+      }
+    },
+    "/api/family/grants/{grantId}/revoke": {
+      "post": {
+        "operationId": "revokeFamilyGrant",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MutationResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeRequest"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "grantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UUID"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uri"
+            },
+            "description": "必须是受支持 same-origin，CSRF 校验不靠 Cookie 存在。"
+          }
+        ]
+      }
+    },
+    "/api/family/overview": {
+      "get": {
+        "operationId": "getFamilyOverview",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Overview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/family/grants/{grantId}/media": {
+      "get": {
+        "operationId": "getFamilyGrantMedia",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "grantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UUID"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          }
+        ]
+      }
+    },
+    "/api/family/operations/by-key": {
+      "get": {
+        "operationId": "getFamilyOperationByKey",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "name": "operationType",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "share_grant",
+                "share_revoke"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "/api/family/operations/{operationId}": {
+      "get": {
+        "operationId": "getFamilyOperation",
+        "tags": [
+          "家庭账号"
+        ],
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已确认成功（共享 MutationResult 为本次历史结果，不是当前授权）",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "标准脱敏错误；非2xx不伪装空数据/撤销成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "operationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/UUID"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "mt_session"
+      }
+    },
+    "schemas": {
+      "Id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "UUID": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "GrantVersion": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 19,
+        "pattern": "^[1-9][0-9]{0,18}$",
+        "description": "正整数十进制字符串，额外数值校验<=9223372036854775807，不转Number。"
+      },
+      "Time": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "GrantState": {
+        "type": "string",
+        "enum": [
+          "active",
+          "revoked"
+        ]
+      },
+      "Outcome": {
+        "type": "string",
+        "enum": [
+          "committed",
+          "not_committed",
+          "unknown",
+          "pending"
+        ]
+      },
+      "OperationType": {
+        "type": "string",
+        "enum": [
+          "share_grant",
+          "share_revoke",
+          "member_create",
+          "member_status"
+        ]
+      },
+      "Member": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "memberId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "username": {
+            "type": "string"
+          },
+          "isDisabled": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/Time"
+          }
+        },
+        "required": [
+          "memberId",
+          "username",
+          "isDisabled",
+          "createdAt"
+        ]
+      },
+      "CreateMember": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "username": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 128,
+            "description": "保留原大小写、拒绝首尾空白与控制字符，不修复输入。"
+          },
+          "password": {
+            "type": "string",
+            "minLength": 6,
+            "maxLength": 1024,
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ]
+      },
+      "SetMemberStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "isDisabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "isDisabled"
+        ]
+      },
+      "Grant": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "grantId": {
+            "$ref": "#/components/schemas/UUID"
+          },
+          "ownerId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "storageId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "memberId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "grantState": {
+            "$ref": "#/components/schemas/GrantState"
+          },
+          "grantVersion": {
+            "$ref": "#/components/schemas/GrantVersion"
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "updatedAt": {
+            "$ref": "#/components/schemas/Time"
+          }
+        },
+        "required": [
+          "grantId",
+          "ownerId",
+          "storageId",
+          "memberId",
+          "grantState",
+          "grantVersion",
+          "createdAt",
+          "updatedAt"
+        ]
+      },
+      "GrantRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "storageId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "memberId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "expectedGrantVersion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GrantVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "storageId",
+          "memberId",
+          "expectedGrantVersion"
+        ]
+      },
+      "RevokeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "expectedGrantVersion": {
+            "$ref": "#/components/schemas/GrantVersion"
+          }
+        },
+        "required": [
+          "expectedGrantVersion"
+        ]
+      },
+      "OperationResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "requestId": {
+            "$ref": "#/components/schemas/UUID"
+          },
+          "operationId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UUID"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operationType": {
+            "$ref": "#/components/schemas/OperationType"
+          },
+          "grantId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UUID"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetGrantVersion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GrantVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "committedGrantVersion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GrantVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "grantVersion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GrantVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "changed": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "errorCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "completedAt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "requestId",
+          "operationId",
+          "operationType",
+          "grantId",
+          "targetGrantVersion",
+          "committedGrantVersion",
+          "grantVersion",
+          "outcome",
+          "changed",
+          "errorCode",
+          "completedAt"
+        ]
+      },
+      "MutationResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "requestId": {
+            "$ref": "#/components/schemas/UUID"
+          },
+          "operationId": {
+            "$ref": "#/components/schemas/UUID"
+          },
+          "operationType": {
+            "$ref": "#/components/schemas/OperationType"
+          },
+          "grantId": {
+            "$ref": "#/components/schemas/UUID"
+          },
+          "targetGrantVersion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GrantVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "committedGrantVersion": {
+            "$ref": "#/components/schemas/GrantVersion"
+          },
+          "grantVersion": {
+            "$ref": "#/components/schemas/GrantVersion"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "committed"
+            ]
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "errorCode": {
+            "type": "null"
+          },
+          "completedAt": {
+            "$ref": "#/components/schemas/Time"
+          }
+        },
+        "required": [
+          "requestId",
+          "operationId",
+          "operationType",
+          "grantId",
+          "targetGrantVersion",
+          "committedGrantVersion",
+          "grantVersion",
+          "outcome",
+          "changed",
+          "errorCode",
+          "completedAt"
+        ]
+      },
+      "GrantStateView": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "grantId": {
+            "$ref": "#/components/schemas/UUID"
+          },
+          "ownerId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "storageId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "memberId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "grantState": {
+            "$ref": "#/components/schemas/GrantState"
+          },
+          "grantVersion": {
+            "$ref": "#/components/schemas/GrantVersion"
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "updatedAt": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "mediaState": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "ready",
+              "empty",
+              null
+            ]
+          },
+          "totalMedia": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        },
+        "required": [
+          "grantId",
+          "ownerId",
+          "storageId",
+          "memberId",
+          "grantState",
+          "grantVersion",
+          "createdAt",
+          "updatedAt",
+          "mediaState",
+          "totalMedia"
+        ]
+      },
+      "Overview": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sharingState": {
+            "type": "string",
+            "enum": [
+              "none",
+              "active",
+              "revoked"
+            ]
+          },
+          "grants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GrantStateView"
+            }
+          }
+        },
+        "required": [
+          "sharingState",
+          "grants"
+        ]
+      },
+      "MemberList": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Member"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "GrantList": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "MediaItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "itemId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "name": {
+            "type": "string"
+          },
+          "mediaType": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "tv",
+              "variety",
+              "anime"
+            ]
+          }
+        },
+        "required": [
+          "itemId",
+          "name",
+          "mediaType"
+        ]
+      },
+      "MediaPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "grantId": {
+            "$ref": "#/components/schemas/UUID"
+          },
+          "grantVersion": {
+            "$ref": "#/components/schemas/GrantVersion"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MediaItem"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "grantId",
+          "grantVersion",
+          "items",
+          "total",
+          "page",
+          "pageSize"
+        ]
+      },
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "category": {
+                "type": "string",
+                "enum": [
+                  "validation",
+                  "authentication",
+                  "authorization",
+                  "conflict",
+                  "unavailable",
+                  "internal"
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "requestId": {
+                "$ref": "#/components/schemas/UUID"
+              },
+              "operation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OperationResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "code",
+              "category",
+              "message",
+              "requestId",
+              "operation"
+            ]
+          }
+        },
+        "required": [
+          "error"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "session": []
+    }
+  ]
+}
