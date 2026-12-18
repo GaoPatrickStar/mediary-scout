@@ -3,7 +3,6 @@ import { requireFamilyOwner, runFamilyRoute, familyJson, familyQuery, familyKey,
 import { revokeFamilyGrant } from "../../../../../../lib/family-share-service";
 import { revokeSchema } from "../../../../../../lib/family-share-schemas";
 import { afterCommittedShareRevoke } from "../../../../../../lib/family-share-notify";
-export const runtime = "nodejs";
 export async function POST(request: NextRequest, context: { params: Promise<{ grantId: string }> }) {
   return runFamilyRoute(request, async c => {
     requireFamilyOwner(c);

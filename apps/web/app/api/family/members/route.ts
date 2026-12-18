@@ -2,7 +2,6 @@ import { NextRequest } from "next/server";
 import { requireFamilyOwner, runFamilyRoute, familyJson, familyQuery, familyKey, familyBody, familyDigestSecret } from "../../../../lib/family-share-http";
 import { listFamilyMembers, createFamilyMember } from "../../../../lib/family-share-service";
 import { createMemberSchema } from "../../../../lib/family-share-schemas";
-export const runtime = "nodejs";
 export async function GET(request: NextRequest) {
   return runFamilyRoute(request, async c => {
     requireFamilyOwner(c);

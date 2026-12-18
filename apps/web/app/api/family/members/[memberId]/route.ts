@@ -3,7 +3,6 @@ import { requireFamilyOwner, runFamilyRoute, familyJson, familyQuery, familyKey,
 import { setFamilyMemberStatusWithOutcome } from "../../../../../lib/family-share-service";
 import { memberStatusSchema } from "../../../../../lib/family-share-schemas";
 import { cancelFamilyViewerStreams } from "../../../../../lib/family-share-streams";
-export const runtime = "nodejs";
 export async function PATCH(request: NextRequest, context: { params: Promise<{ memberId: string }> }) {
   return runFamilyRoute(request, async c => {
     requireFamilyOwner(c);
