@@ -739,8 +739,8 @@ export async function untrackTrackedTitle(
   if (hasActiveRun) {
     return { status: "in_flight", removedSeasons: 0 };
   }
-  const storageIds = [...new Set(states.map((s) => s.connectedStorageId))].filter(
-    (sid) => allowedStorageIds === null || allowedStorageIds.includes(sid),
+  const storageIds = [...new Set(states.map((s) => s.connectedStorageId))].filter((sid) =>
+    sid === null ? allowedStorageIds === null : allowedStorageIds === null || allowedStorageIds.includes(sid),
   );
   let removedSeasons = 0;
   for (const sid of storageIds) {
@@ -756,7 +756,7 @@ export async function untrackTrackedTitle(
     }
     if (res.status === "untracked") {
       removedSeasons += res.removedSeasons;
-      if (res.deletion) {
+      if (res.deletion && sid !== null) {
         pendingDeletions.push({ storageId: sid, snapshot: res.deletion });
       }
     }
