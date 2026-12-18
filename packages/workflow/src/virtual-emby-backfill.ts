@@ -21,10 +21,14 @@
 
 import type { ConnectedStorage } from "./account-credentials.js";
 import type { EpisodeCopy } from "./domain.js";
+import type { OfficialEpisodeTitle } from "./episode-code.js";
+import { varietyEpisodeCodeFromOfficialTitles } from "./episode-code.js";
+import { buildQualityEvidence, serializeQualityEvidence } from "./media-quality.js";
 import type { StorageExecutor } from "./ports.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { inferSeasonFileEpisodeCode } from "./runner-v2.js";
 import { isBrandStorageAuthError } from "./storage-auth-error.js";
+import { tmdbKindForMediaType } from "./tmdb-enrichment.js";
 
 const DEFAULT_PER_DRIVE_DELAY_MS = 150;
 const MAIN_VIDEO_THRESHOLD_BYTES = 100 * 1024 * 1024;
@@ -240,14 +244,44 @@ function filterOutTinySamples<T extends { id: string; sizeBytes: number }>(sorte
   return kept.length > 0 ? kept : [sortedDesc[0]!];
 }
 
+/** Official episode titles for every candidate season, keyed `tmdbId::seasonNumber`,
+ *  loaded from the persisted TMDB enrichment cache in one pass (no live TMDB call). */
+async function loadOfficialEpisodesBySeason(
+  repository: WorkflowRepository,
+  candidates: readonly CandidateSeason[],
+): Promise<Map<string, OfficialEpisodeTitle[]>> {
+  const out = new Map<string, OfficialEpisodeTitle[]>();
+  if (!repository.listTmdbEnrichments) return out;
+  const keys = new Map<string, { tmdbKind: ReturnType<typeof tmdbKindForMediaType>; tmdbId: number }>();
+  for (const c of candidates) {
+    if (c.state.title.type === "movie") continue;
+    keys.set(`${c.state.title.type}::${c.state.title.tmdbId}`, {
+      tmdbKind: tmdbKindForMediaType(c.state.title.type),
+      tmdbId: c.state.title.tmdbId,
+    });
+  }
+  if (keys.size === 0) return out;
+  const rows = await repository.listTmdbEnrichments([...keys.values()]).catch(() => []);
+  for (const row of rows) {
+    if (row.tmdbKind !== "tv" || !("seasonData" in row) || !row.seasonData) continue;
+    const episodes = row.seasonData.episodes;
+    if (!episodes || episodes.length === 0) continue;
+    out.set(
+      `${row.tmdbId}::${row.seasonNumber}`,
+      episodes.map((ep) => ({ episodeNumber: ep.episodeNumber, name: ep.name })),
+    );
+  }
+  return out;
+}
+
 function buildCopiesFromDirectoryListing(
   candidate: CandidateSeason,
   videoFiles: readonly { id: string; name?: string; sizeBytes: number; episodeCode: string | null }[],
   nowIso: string,
+  officialEpisodes?: readonly OfficialEpisodeTitle[],
 ): EpisodeCopy[] {
   if (videoFiles.length === 0) return [];
   const { state, storage, existingCodes, pointerlessCodes } = candidate;
-  const quality = state.season.qualityPreference?.trim() || null;
 
   if (state.title.type === "movie") {
     if (existingCodes.size > 0) return [];
@@ -258,6 +292,7 @@ function buildCopiesFromDirectoryListing(
     const filtered = filterOutTinySamples(sortVideosDesc(featureCandidates));
     const primary = filtered[0];
     if (!primary?.id) return [];
+    const movieQuality = serializeQualityEvidence(buildQualityEvidence({ originalName: primary.name ?? null }));
     return [
       {
         trackedSeasonId: state.season.id,
@@ -265,7 +300,7 @@ function buildCopiesFromDirectoryListing(
         storageId: storage.id,
         fileIds: [primary.id],
         sizeBytes: Number.isFinite(primary.sizeBytes) && primary.sizeBytes > 0 ? primary.sizeBytes : null,
-        quality,
+        quality: movieQuality,
         runId: BACKFILL_RUN_ID,
         recordedAt: nowIso,
         fileStatus: "present",
@@ -279,10 +314,18 @@ function buildCopiesFromDirectoryListing(
   const obtainedCodes = new Set(
     state.episodes.filter((ep) => ep.obtained).map((ep) => ep.episodeCode),
   );
-  const filesByCode = new Map<string, Array<{ id: string; sizeBytes: number }>>();
+  const filesByCode = new Map<string, Array<{ id: string; name?: string; sizeBytes: number }>>();
   for (const vf of videoFiles) {
-    if (!vf.id || !vf.name?.trim() || isExtraOrTrailerFileName(vf.name)) continue;
-    const code = inferSeasonFileEpisodeCode(vf.name, state.season.seasonNumber, vf.episodeCode);
+    if (!vf.id || !vf.name?.trim()) continue;
+    // A trailer/sample/花絮 cut is never an episode — unless the season's official
+    // episode list names it as one (variety 花絮特辑 are real TMDB episodes, e.g.
+    // 现在就出发 S4 E47 = 第5期花絮特辑).
+    const officialCode = varietyEpisodeCodeFromOfficialTitles(vf.name, state.season.seasonNumber, officialEpisodes);
+    const code =
+      officialCode ??
+      (isExtraOrTrailerFileName(vf.name)
+        ? null
+        : inferSeasonFileEpisodeCode(vf.name, state.season.seasonNumber, vf.episodeCode, officialEpisodes));
     if (!code) continue;
     if (!obtainedCodes.has(code)) continue;
     // A row that already HAS pointers is final; a pointer-less row is repairable, so
@@ -293,7 +336,7 @@ function buildCopiesFromDirectoryListing(
       bucket = [];
       filesByCode.set(code, bucket);
     }
-    bucket.push({ id: vf.id, sizeBytes: vf.sizeBytes });
+    bucket.push({ id: vf.id, ...(vf.name ? { name: vf.name } : {}), sizeBytes: vf.sizeBytes });
   }
 
   const out: EpisodeCopy[] = [];
@@ -302,10 +345,14 @@ function buildCopiesFromDirectoryListing(
     const dedupIds: string[] = [];
     const seen = new Set<string>();
     let totalSize = 0;
+    let epQuality: string | null = null;
     for (const f of filtered) {
       if (seen.has(f.id)) continue;
       seen.add(f.id);
       dedupIds.push(f.id);
+      if (!epQuality && f.name) {
+        epQuality = serializeQualityEvidence(buildQualityEvidence({ originalName: f.name }));
+      }
       if (Number.isFinite(f.sizeBytes) && f.sizeBytes > 0) {
         totalSize += f.sizeBytes;
       }
@@ -317,7 +364,7 @@ function buildCopiesFromDirectoryListing(
       storageId: storage.id,
       fileIds: dedupIds,
       sizeBytes: totalSize > 0 ? totalSize : null,
-      quality,
+      quality: epQuality,
       runId: BACKFILL_RUN_ID,
       recordedAt: nowIso,
       fileStatus: "present",
@@ -358,6 +405,7 @@ export async function backfillVirtualEmbyCopies(input: {
   const nowFn = input.now ?? (() => new Date());
   const perDriveDelayMs = input.perDriveDelayMs ?? DEFAULT_PER_DRIVE_DELAY_MS;
   const candidates = await loadCandidateSeasons(input.repository, input.accountId);
+  const officialBySeason = await loadOfficialEpisodesBySeason(input.repository, candidates);
 
   const progress: VirtualEmbyBackfillProgress = {
     totalSeasons: candidates.length,
@@ -438,7 +486,12 @@ export async function backfillVirtualEmbyCopies(input: {
         try {
           const videoFiles = await executor.listVideoFiles(candidate.state.season.storageDirectoryId);
           const nowIso = nowFn().toISOString();
-          const newCopies = buildCopiesFromDirectoryListing(candidate, videoFiles, nowIso);
+          const newCopies = buildCopiesFromDirectoryListing(
+            candidate,
+            videoFiles,
+            nowIso,
+            officialBySeason.get(`${candidate.state.title.tmdbId}::${candidate.state.season.seasonNumber}`),
+          );
           if (newCopies.length > 0) {
             // Two disjoint repairs: rows that did not exist yet are inserted; rows that
             // existed but had no file pointers (a truncated listing wrote them that way)
