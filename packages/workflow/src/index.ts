@@ -56,6 +56,7 @@ export * from "./storage-auth-error.js";
 export * from "./storage-executor-factory.js";
 export * from "./drive-download-cache.js";
 export * from "./virtual-emby.js";
+export * from "./untrack-cloud-delete.js";
 export * from "./virtual-emby-backfill.js";
 export * from "./virtual-emby-subtitles.js";
 export * from "./pan115-storage-factory.js";

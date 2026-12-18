@@ -26,7 +26,14 @@ import type { PersistWorkflowRunSnapshotInput, WorkflowRepository } from "./repo
 import { userMessageDrive } from "./user-requests.js";
 import { formatReportPushText, stampReplaceNotification } from "./notification-report.js";
 import { shortDriveLabel } from "./storage-brands.js";
-import { episodeCodeFromFileName, seasonEpisodeCodeFromFileName } from "./episode-code.js";
+import {
+  episodeCodeFromFileName,
+  seasonEpisodeCodeFromFileName,
+  parseVarietyIssueTag,
+  varietyEpisodeCodeFromOfficialTitles,
+  type OfficialEpisodeTitle,
+} from "./episode-code.js";
+import { tmdbKindForMediaType } from "./tmdb-enrichment.js";
 import { buildQualityEvidence, serializeQualityEvidence } from "./media-quality.js";
 import {
   createLocalSubtitleLandingPort,
@@ -287,6 +294,7 @@ export function inferSeasonFileEpisodeCode(
   fileName: string | undefined,
   seasonNumber: number,
   explicitCode: string | null,
+  officialEpisodes?: readonly OfficialEpisodeTitle[],
 ): string | null {
   const seasonPrefix = `S${String(seasonNumber).padStart(2, "0")}`;
   // The file sits in this season's directory. The parser reports a season-less name
@@ -301,6 +309,14 @@ export function inferSeasonFileEpisodeCode(
     return fileName === undefined || /[Ss]\d{1,2}[Ee]\d/.test(fileName) ? null : normalizedEp;
   };
   if (explicitCode) return inThisSeason(explicitCode);
+  // Variety split parts (`第3期上`) and extra cuts (`第7期加更`, `第5期花絮特辑`) only
+  // map through the season's official episode titles: `第7期加更` is a bonus clip,
+  // NOT episode 7, and `第3期上` is not episode 3. Unconfirmed tags yield nothing
+  // instead of a wrong episode number.
+  const varietyTag = parseVarietyIssueTag(fileName);
+  if (varietyTag && (varietyTag.part !== null || varietyTag.extra !== null)) {
+    return varietyEpisodeCodeFromOfficialTitles(fileName, seasonNumber, officialEpisodes);
+  }
   return seasonEpisodeCodeFromFileName(fileName, seasonNumber);
 }
 
@@ -345,6 +361,7 @@ function resolveCopyQualityMetadata(input: {
 async function scanTouchedSeasonDrives(
   touched: NonNullable<BridgedV2Result["touchedTargetDrives"]>,
   seasonNumber: number,
+  officialEpisodes?: readonly OfficialEpisodeTitle[],
 ): Promise<TouchedSeasonDriveScan[]> {
   const results = await Promise.all(
     touched.map(async (drive): Promise<TouchedSeasonDriveScan | null> => {
@@ -359,7 +376,7 @@ async function scanTouchedSeasonDrives(
       const byEp = new Map<string, { fileIds: string[]; sizeBytes: number; fileNames: string[] }>();
       let unmappedFileCount = 0;
       for (const vf of videoFiles) {
-        const code = inferSeasonFileEpisodeCode(vf.name, seasonNumber, vf.episodeCode);
+        const code = inferSeasonFileEpisodeCode(vf.name, seasonNumber, vf.episodeCode, officialEpisodes);
         if (!code) {
           // Only a name that says nothing counts; a misfiled episode of another season
           // says plenty and must not draw the fallback to its drive.
@@ -378,13 +395,44 @@ async function scanTouchedSeasonDrives(
   return results.filter((s): s is TouchedSeasonDriveScan => s !== null);
 }
 
+/** Official episode titles of one season, read from the persisted TMDB enrichment cache
+ *  (no live TMDB call). They are what confirms a variety file name whose bare number
+ *  cannot: `第3期上` → S04E05, while `第7期加更` stays unmapped. */
+async function loadOfficialSeasonEpisodes(input: {
+  repository: WorkflowRepository;
+  title: MediaTitle;
+  seasonNumber: number;
+}): Promise<OfficialEpisodeTitle[] | undefined> {
+  if (input.title.type === "movie" || !input.repository.listTmdbEnrichments) return undefined;
+  try {
+    const rows = await input.repository.listTmdbEnrichments([
+      { tmdbKind: tmdbKindForMediaType(input.title.type), tmdbId: input.title.tmdbId },
+    ]);
+    const record = rows.find(
+      (row) =>
+        row.tmdbKind === "tv" && row.tmdbId === input.title.tmdbId && row.seasonNumber === input.seasonNumber,
+    );
+    const episodes = record && "seasonData" in record ? record.seasonData?.episodes : undefined;
+    if (!episodes || episodes.length === 0) return undefined;
+    return episodes.map((episode) => ({ episodeNumber: episode.episodeNumber, name: episode.name }));
+  } catch {
+    return undefined;
+  }
+}
+
 function createLazySeasonScans(
   touched: BridgedV2Result["touchedTargetDrives"],
   seasonNumber: number,
+  loadOfficialEpisodes?: () => Promise<OfficialEpisodeTitle[] | undefined>,
 ): () => Promise<TouchedSeasonDriveScan[]> {
   let promise: Promise<TouchedSeasonDriveScan[]> | undefined;
   return () => {
-    promise ??= scanTouchedSeasonDrives(touched ?? [], seasonNumber);
+    promise ??= (async () => {
+      const official = loadOfficialEpisodes
+        ? await loadOfficialEpisodes().catch(() => undefined)
+        : undefined;
+      return scanTouchedSeasonDrives(touched ?? [], seasonNumber, official);
+    })();
     return promise;
   };
 }
@@ -569,8 +617,7 @@ async function recordTouchedSeasonCopies(input: {
   for (const scan of scans) {
     const { drive, seasonDirId, videoFiles, byEp } = scan;
     const driveCodes = [...(attribution.get(drive.storageId) ?? [])];
-    // What a secondary drive already held: kept in its snapshot below, and a reason
-    // not to share its directory's bytes among this run's episodes.
+    // What a secondary drive already held: kept in its snapshot below.
     const existingDriveState =
       drive.storageId !== input.primaryStorageId && driveCodes.length > 0
         ? await input.repository.getTrackedSeasonState(input.seasonResult.season.id, {
@@ -578,17 +625,10 @@ async function recordTouchedSeasonCopies(input: {
             connectedStorageId: drive.storageId,
           })
         : null;
-    const driveHeldBefore =
-      drive.storageId === input.primaryStorageId
-        ? prior.size > 0
-        : (existingDriveState?.episodes ?? []).some((e) => e.obtained);
-    // Opaque names: share the directory's bytes among the episodes — only when the
-    // directory holds nothing but this run's files (no episode the drive held before).
-    const dirHoldsOnlyThisRun = !driveHeldBefore;
-    const perFileFallbackBytes =
-      byEp.size === 0 && videoFiles.length > 0 && driveCodes.length > 0 && dirHoldsOnlyThisRun
-        ? Math.round(videoFiles.reduce((sum, vf) => sum + vf.sizeBytes, 0) / driveCodes.length)
-        : null;
+    // Opaque names: an episode no file name maps to keeps a pointer-less row (the
+    // backfill repairs it later) but NEVER borrows the directory's total bytes —
+    // smearing one total across 20 episodes fabricated identical sizes (现在就出发 S4
+    // showed 20 × 3.3 GB) and made unindexed episodes look like real copies.
     for (const code of driveCodes) {
       const info = byEp.get(code);
       const fallbackFileIds = verifiedByCode.get(code) ?? [];
@@ -598,7 +638,7 @@ async function recordTouchedSeasonCopies(input: {
         episodeCode: code,
         storageId: drive.storageId,
         fileIds: copyFileIds,
-        sizeBytes: info ? info.sizeBytes : perFileFallbackBytes,
+        sizeBytes: info ? info.sizeBytes : null,
         quality: resolveCopyQualityMetadata({
           storageId: drive.storageId,
           fileIds: copyFileIds,
@@ -767,6 +807,12 @@ async function persistSingleSeason(input: {
   const getScans = createLazySeasonScans(
     input.bridged.touchedTargetDrives,
     seasonResult.season.seasonNumber,
+    () =>
+      loadOfficialSeasonEpisodes({
+        repository: input.repository,
+        title: input.title,
+        seasonNumber: seasonResult.season.seasonNumber,
+      }),
   );
   const primaryEpisodes = await resolvePrimaryDriveSeasonEpisodes({
     repository: input.repository,
@@ -1023,6 +1069,12 @@ export async function runSeriesInitializationV2AndPersist(
     const getScans = createLazySeasonScans(
       bridged.touchedTargetDrives,
       seasonResult.season.seasonNumber,
+      () =>
+        loadOfficialSeasonEpisodes({
+          repository: input.repository,
+          title: input.title,
+          seasonNumber: seasonResult.season.seasonNumber,
+        }),
     );
     const primaryEpisodes = await resolvePrimaryDriveSeasonEpisodes({
       repository: input.repository,
@@ -1183,6 +1235,12 @@ export async function runReplaceRequestV2AndPersist(
     const getScans = createLazySeasonScans(
       bridged.touchedTargetDrives,
       seasonResult.season.seasonNumber,
+      () =>
+        loadOfficialSeasonEpisodes({
+          repository: input.repository,
+          title: input.title,
+          seasonNumber: seasonResult.season.seasonNumber,
+        }),
     );
     const primaryEpisodes = await resolvePrimaryDriveSeasonEpisodes({
       repository: input.repository,

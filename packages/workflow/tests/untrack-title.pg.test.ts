@@ -232,6 +232,76 @@ d("untrackTitle (Postgres)", () => {
     }
   });
 
+  it("取消追踪同时清掉 episode_copies；deleteCloudFiles 返回删除快照；staging_recovery 仅在删盘时拦截", async () => {
+    const pool = new pg.Pool({ connectionString: URL });
+    const repo = new PostgresWorkflowRepository(pool);
+    try {
+      await initializeWorkflowPostgresSchema(pool);
+      await cleanup(pool);
+      await seedSeason(repo, { tmdbId: 505, seasonNumber: 1, storageId: DRIVE_A });
+      await repo.upsertEpisodeCopies([
+        {
+          trackedSeasonId: "tmdb_tv_505_s1",
+          episodeCode: "S01E01",
+          storageId: DRIVE_A,
+          fileIds: ["f_a1", "f_a2"],
+          sizeBytes: 123,
+          quality: null,
+          runId: "run_seed",
+          recordedAt: "2026-06-21T00:01:00.000Z",
+        },
+      ]);
+
+      // A running staging_recovery does NOT block a plain untrack…
+      await repo.saveWorkflowRunSnapshot({
+        accountId: ACCOUNT,
+        connectedStorageId: DRIVE_A,
+        title: tvTitle(505),
+        season: tvSeason(505, 1, "active"),
+        workflowRun: {
+          id: "run_staging_recovery_505",
+          kind: "staging_recovery",
+          status: "running",
+          trackedSeasonId: "tmdb_tv_505_s1",
+          startedAt: "2026-06-21T00:00:00.000Z",
+          finishedAt: null,
+          auditEvents: [],
+        },
+        episodes: createEpisodeStates({ trackedSeasonId: "tmdb_tv_505_s1", seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1 }),
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+      // …but it DOES block when cloud files are being deleted (it moves files into the dir).
+      const blocked = await repo.untrackTitle(505, { accountId: ACCOUNT, connectedStorageId: DRIVE_A }, "tv", 1, {
+        deleteCloudFiles: true,
+      });
+      expect(blocked).toEqual({ status: "in_flight", removedSeasons: 0 });
+      expect((await pool.query("SELECT 1 FROM episode_copies WHERE tracked_season_id = 'tmdb_tv_505_s1'")).rowCount).toBe(1);
+
+      // Finish the recovery run, then untrack with cloud deletion.
+      await pool.query("UPDATE workflow_runs SET payload = jsonb_set(payload, '{status}', '\"succeeded\"') WHERE id = 'run_staging_recovery_505'");
+      const result = await repo.untrackTitle(505, { accountId: ACCOUNT, connectedStorageId: DRIVE_A }, "tv", 1, {
+        deleteCloudFiles: true,
+      });
+      expect(result).toEqual({
+        status: "untracked",
+        removedSeasons: 1,
+        deletion: {
+          title: { id: "tmdb_tv_505", title: "Show 505", year: 2026, tmdbId: 505, type: "tv" },
+          wholeTitle: false,
+          seasons: [{ seasonNumber: 1, storageDirectoryId: "dir", fileIds: ["f_a1", "f_a2"] }],
+        },
+      });
+      expect((await pool.query("SELECT 1 FROM episode_copies WHERE tracked_season_id = 'tmdb_tv_505_s1'")).rowCount).toBe(0);
+      expect((await pool.query("SELECT 1 FROM episode_states WHERE tracked_season_id = 'tmdb_tv_505_s1'")).rowCount).toBe(0);
+    } finally {
+      await cleanup(pool);
+      await pool.end();
+    }
+  });
+
   it("在途 running 拒绝:返回 in_flight,零删除", async () => {
     const pool = new pg.Pool({ connectionString: URL });
     const repo = new PostgresWorkflowRepository(pool);

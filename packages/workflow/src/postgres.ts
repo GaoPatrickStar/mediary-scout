@@ -60,6 +60,10 @@ import {
   DuplicateUsernameError,
   UNSCOPED_STORAGE,
   type WorkflowRunReservationResult,
+  buildUntrackDeletionSnapshot,
+  type UntrackDeletionSnapshot,
+  type UntrackTitleOptions,
+  type UntrackTitleResult,
   type WorkflowRepository,
 } from "./repository.js";
 import type {
@@ -986,6 +990,14 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       "DELETE FROM episode_states WHERE tracked_season_id = $1 AND connected_storage_id = $2",
       [seasonId, storageValue],
     );
+    // Per-copy inventory rows belong to the season too: leaving them behind keeps
+    // Virtual Emby / the unified cross-drive view serving a copy of an untracked
+    // season ("zombie copy") and, when cloud files are deleted too, hands a later
+    // re-track dead file ids.
+    await client.query(
+      "DELETE FROM episode_copies WHERE tracked_season_id = $1 AND storage_id = $2",
+      [seasonId, storageValue],
+    );
     const season = await this.selectOne<TrackedSeason>(
       client,
       "SELECT payload FROM tracked_seasons WHERE id = $1 AND connected_storage_id = $2",
@@ -1001,7 +1013,25 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         [season.mediaTitleId],
       );
       if (siblingSeasons.rowCount === 0) {
+        // The title is gone from this account's library for good → its shared local
+        // subtitle rows have nothing left to attach to.
+        const title = await this.selectOne<MediaTitle>(
+          client,
+          "SELECT payload FROM media_titles WHERE id = $1",
+          [season.mediaTitleId],
+        );
+        const owner = await this.selectOne<{ account_id: string }>(
+          client,
+          "SELECT account_id FROM tracked_seasons WHERE id = $1 AND connected_storage_id = $2",
+          [seasonId, storageValue],
+        );
         await client.query("DELETE FROM media_titles WHERE id = $1", [season.mediaTitleId]);
+        if (title) {
+          await client.query(
+            "DELETE FROM local_subtitles WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4",
+            [owner?.account_id ?? DEFAULT_ACCOUNT_ID, title.tmdbId, title.type, season.seasonNumber],
+          );
+        }
       }
     }
   }
@@ -1011,7 +1041,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     scope: WorkflowScope,
     mediaKind: "movie" | "tv",
     seasonNumber?: number,
-  ): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
+    options?: UntrackTitleOptions,
+  ): Promise<UntrackTitleResult> {
     // Enumerate this drive's target seasons for the title (reuse scoped read).
     // Match mediaKind too: TMDB movie/tv id namespaces collide (movie 278 ≠ tv 278),
     // so filtering by numeric tmdbId alone would untrack the wrong title. "tv"
@@ -1041,11 +1072,13 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       // finds the season gone (not_tracked) instead of tracking it again.
       await lockWorkflowTitle(client, workScope.accountId, scope.connectedStorageId, workScope.titleKey);
       // In-flight guard: a running run on any target season → refuse, delete nothing.
-      // A staging_recovery is hidden and cannot be cancelled, so it does not count.
+      // A staging_recovery is hidden and cannot be cancelled, so it does not count —
+      // unless cloud files are being deleted too (it moves staging files into the dir).
       const running = await client.query(
         "SELECT 1 FROM workflow_runs WHERE tracked_season_id = ANY($1) AND connected_storage_id = $2 " +
-          "AND payload->>'status' = 'running' AND payload->>'kind' IS DISTINCT FROM 'staging_recovery' LIMIT 1",
-        [targetSeasonIds, storageValue],
+          "AND payload->>'status' = 'running' " +
+          "AND (payload->>'kind' IS DISTINCT FROM 'staging_recovery' OR $3::boolean) LIMIT 1",
+        [targetSeasonIds, storageValue, options?.deleteCloudFiles === true],
       );
       // …and a queued or running replace_request of the work, whichever season it is
       // recorded on: it covers every season tracked when it starts and writes a record for
@@ -1057,6 +1090,31 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       );
       if ((running.rowCount ?? 0) > 0 || replaceActive) {
         return { status: "in_flight" as const, removedSeasons: 0 };
+      }
+      // Deletion snapshot (only when cloud deletion was asked for): taken BEFORE the rows
+      // are removed — the DB commits first, the drive is deleted afterwards.
+      let deletion: UntrackDeletionSnapshot | undefined;
+      if (options?.deleteCloudFiles) {
+        const copyRows = await client.query<{ tracked_season_id: string; file_ids: unknown }>(
+          "SELECT tracked_season_id, file_ids FROM episode_copies WHERE tracked_season_id = ANY($1) AND storage_id = $2",
+          [targetSeasonIds, storageValue],
+        );
+        const fileIdsBySeason = new Map<string, string[]>();
+        for (const row of copyRows.rows) {
+          const ids = Array.isArray(row.file_ids)
+            ? (row.file_ids as string[])
+            : (JSON.parse(String(row.file_ids ?? "[]")) as string[]);
+          fileIdsBySeason.set(row.tracked_season_id, [
+            ...(fileIdsBySeason.get(row.tracked_season_id) ?? []),
+            ...ids,
+          ]);
+        }
+        deletion = buildUntrackDeletionSnapshot({
+          states,
+          seasonNumber,
+          mediaKind,
+          fileIdsBySeasonId: (seasonId) => fileIdsBySeason.get(seasonId) ?? [],
+        });
       }
       // For each season: delete all run children + runs, then tear down the season.
       for (const seasonId of targetSeasonIds) {
@@ -1119,7 +1177,11 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         );
       }
 
-      return { status: "untracked" as const, removedSeasons: targetSeasonIds.length };
+      return {
+        status: "untracked" as const,
+        removedSeasons: targetSeasonIds.length,
+        ...(deletion ? { deletion } : {}),
+      };
     });
   }
 

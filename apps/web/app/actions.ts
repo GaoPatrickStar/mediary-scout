@@ -3,6 +3,8 @@
 import { revalidatePath } from "next/cache";
 import { queueCandidateSeries, queueCandidateTracking, reserveCandidate } from "../lib/workflow-runtime";
 import { assertNotDemo } from "../lib/demo-mode";
+import type { UntrackCloudDeleteSummary } from "../lib/workflow-runtime";
+import { formatUntrackCloudDeleteMessage } from "../lib/untrack-message";
 
 /**
  * Acquire-time LLM pre-check (issue #52) — NARROWED with the shipped free preset:
@@ -401,7 +403,15 @@ export async function untrackTitleAction(input: {
   // untracking a series never deletes a movie with the same id, and vice versa.
   mediaKind: "movie" | "tv";
   seasonNumber?: number;
-}): Promise<{ status: "untracked" | "not_found" | "in_flight"; message: string }> {
+  /** Opt-in: also delete the drive's files (移入回收站) after the untrack commits. */
+  deleteCloudFiles?: boolean;
+  /** Unified view only: narrow the cloud deletion to these drives (account-checked). */
+  targetStorageIds?: string[];
+}): Promise<{
+  status: "untracked" | "not_found" | "in_flight";
+  message: string;
+  cloudDeletes?: UntrackCloudDeleteSummary[];
+}> {
   assertNotDemo();
   const { untrackTrackedTitle } = await import("../lib/workflow-runtime");
   const result = await untrackTrackedTitle(
@@ -409,6 +419,14 @@ export async function untrackTitleAction(input: {
     input.storageId,
     input.mediaKind,
     input.seasonNumber,
+    input.deleteCloudFiles
+      ? {
+          deleteCloudFiles: true,
+          ...(input.targetStorageIds && input.targetStorageIds.length > 0
+            ? { targetStorageIds: input.targetStorageIds }
+            : {}),
+        }
+      : undefined,
   );
   revalidatePath("/");
   revalidatePath(`/show/${input.tmdbId}`);
@@ -418,7 +436,15 @@ export async function untrackTitleAction(input: {
   if (result.status === "not_found") {
     return { status: "not_found", message: "该剧未在当前网盘追踪。" };
   }
-  return { status: "untracked", message: "已取消追踪（网盘文件已保留）。" };
+  const cloudDeletes = result.cloudDeletes;
+  if (!cloudDeletes) {
+    return { status: "untracked", message: "已取消追踪（网盘文件已保留）。" };
+  }
+  return {
+    status: "untracked",
+    message: formatUntrackCloudDeleteMessage(cloudDeletes),
+    cloudDeletes,
+  };
 }
 
 export interface PushSettingsActionResult {

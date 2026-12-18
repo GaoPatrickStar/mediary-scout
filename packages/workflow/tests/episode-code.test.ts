@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   episodeCodeFromFileName,
   inferSeasonFileEpisodeCode,
+  parseVarietyIssueTag,
   seasonEpisodeCodeFromFileName,
 } from "../src/index.js";
 
@@ -85,5 +86,54 @@ describe("episodeCodeFromFileName", () => {
     // Underscore-delimited quality tokens (`02_2160p_WEB-DL.mp4`, `02_4K_HDR.mp4`)
     expect(seasonEpisodeCodeFromFileName("02_2160p_WEB-DL.mp4", 1)).toBe("S01E02");
     expect(seasonEpisodeCodeFromFileName("02_4K_HDR.mp4", 1)).toBe("S01E02");
+  });
+});
+
+describe("variety split parts confirmed by official episode titles", () => {
+  // 现在就出发 S4 (TMDB 231620): 20 正片 = 第1期上..第10期下, 花絮特辑 at E47..
+  const officialS4 = [
+    { episodeNumber: 1, name: "第1期上：看见蔚蓝生机" },
+    { episodeNumber: 2, name: "第1期下：神秘的热带雨林" },
+    { episodeNumber: 5, name: "第3期上：神奇的九寨" },
+    { episodeNumber: 6, name: "第3期下：松潘之旅" },
+    { episodeNumber: 11, name: "第6期上：长城脚下的我们" },
+    { episodeNumber: 12, name: "第6期下：长城脚下的我们" },
+    { episodeNumber: 47, name: "第5期花絮特辑" },
+    { episodeNumber: 51, name: "第10期花絮特辑" },
+  ];
+
+  it("maps 期上/期下 to the official episode number, including Chinese numerals", () => {
+    expect(inferSeasonFileEpisodeCode("2026-10.24-S04-第3期上-4K .mkv", 4, null, officialS4)).toBe("S04E05");
+    expect(inferSeasonFileEpisodeCode("2026-10.15-S04-第3期下-4K .mkv", 4, null, officialS4)).toBe("S04E06");
+    expect(inferSeasonFileEpisodeCode("第1期上-4K .mkv", 4, null, officialS4)).toBe("S04E01");
+    expect(inferSeasonFileEpisodeCode("2026.11.14-第六期上-4K.mkv", 4, null, officialS4)).toBe("S04E11");
+    expect(inferSeasonFileEpisodeCode("2026.11.15-第六期下-4K.mp4", 4, null, officialS4)).toBe("S04E12");
+    expect(inferSeasonFileEpisodeCode("20261129 第8期下(1).mp4", 4, null, officialS4)).toBeNull();
+  });
+
+  it("never turns 加更 / unconfirmed 花絮 cuts into a main episode number", () => {
+    // No official title names 第7期加更 — it is a bonus clip, NOT episode 7.
+    expect(inferSeasonFileEpisodeCode("2026.11.23.第7期加更：王安宇.mkv", 4, null, officialS4)).toBeNull();
+    expect(inferSeasonFileEpisodeCode("第5期还有加更：沈腾.mkv", 4, null, officialS4)).toBeNull();
+    expect(inferSeasonFileEpisodeCode("2026.11.26-第7期花絮特辑.mp4", 4, null, officialS4)).toBeNull();
+    // Even with no metadata at all, a split part / 加更 is not guessed.
+    expect(inferSeasonFileEpisodeCode("第3期上-4K.mkv", 4, null)).toBeNull();
+    expect(inferSeasonFileEpisodeCode("2026.11.23.第7期加更.mkv", 4, null)).toBeNull();
+  });
+
+  it("maps 花絮特辑 when the official episode list names it", () => {
+    expect(inferSeasonFileEpisodeCode("2026.11.12-第5期花絮特辑.mp4", 4, null, officialS4)).toBe("S04E47");
+    expect(inferSeasonFileEpisodeCode("2026.12.17.第10期花絮特辑.mkv", 4, null, officialS4)).toBe("S04E51");
+  });
+
+  it("reads a glued title after 期上 but not 上映/下午", () => {
+    expect(inferSeasonFileEpisodeCode("20241026第1期上爆笑预警沈腾携新老显眼包回归.mp4", 2, null, [
+      { episodeNumber: 1, name: "第1期上：出发！去最美的地方搞抽象！" },
+      { episodeNumber: 2, name: "第1期下：出发！去最美的地方搞抽象！" },
+    ])).toBe("S02E01");
+    expect(parseVarietyIssueTag("第3期上映会.mp4")).toEqual({ issue: 3, part: null, extra: null });
+    expect(parseVarietyIssueTag("第3期下午茶.mp4")).toEqual({ issue: 3, part: null, extra: null });
+    expect(parseVarietyIssueTag("第3期上：神奇的九寨.mkv")).toEqual({ issue: 3, part: "上", extra: null });
+    expect(parseVarietyIssueTag("第7期还有加更.mkv")).toEqual({ issue: 7, part: null, extra: "加更" });
   });
 });

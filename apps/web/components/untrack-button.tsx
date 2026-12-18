@@ -12,7 +12,8 @@ import { isDemoModeClient } from "../lib/demo-mode";
  * (该季变回未追踪、本组件随之卸载)。两步确认(危险操作);demo 只读模式不渲染。
  * storageId 必填透传当前工作区——取消必须作用在用户正在看的那块盘。mediaKind 区分
  * movie/tv 命名空间(同一数字 id 可同时是电影和剧集),避免误删同 id 的另一类。
- * 不碰网盘文件(纯应用侧忘记追踪)。
+ * 默认不碰网盘文件(纯应用侧忘记追踪);确认区可勾选「同时删除网盘对应文件」,
+ * 勾选后由后端在提交取消追踪后逐盘把对应目录移入网盘回收站。
  */
 export function UntrackButton({
   tmdbId,
@@ -39,6 +40,8 @@ export function UntrackButton({
   // A non-success outcome (in_flight / not_found) shown next to the button — NOT
   // in place of it, so the user can retry without leaving the page.
   const [message, setMessage] = useState<string | null>(null);
+  // Opt-in cloud deletion (default off = today's behavior: files stay on the drive).
+  const [deleteCloudFiles, setDeleteCloudFiles] = useState(false);
 
   // Read-only demo: management actions aren't offered.
   if (isDemoModeClient()) return null;
@@ -54,6 +57,7 @@ export function UntrackButton({
             storageId,
             mediaKind,
             ...(seasonNumber !== undefined ? { seasonNumber } : {}),
+            ...(deleteCloudFiles ? { deleteCloudFiles: true } : {}),
           }),
         (msg) => {
           setMessage(msg);
@@ -78,10 +82,23 @@ export function UntrackButton({
     <span className="untrack-confirm">
       {confirming ? (
         <>
-          <span className="untrack-note">取消后从媒体库移除，网盘文件保留（重新获取可秒传恢复）。</span>
+          <span className="untrack-note">
+            {deleteCloudFiles
+              ? "取消后从媒体库移除，并删除网盘对应目录（移入回收站，部分网盘需手动清空回收站才释放容量）。"
+              : "取消后从媒体库移除，网盘文件保留（重新获取可秒传恢复）。"}
+          </span>
+          <label className="untrack-delete-option">
+            <input
+              type="checkbox"
+              checked={deleteCloudFiles}
+              disabled={isPending}
+              onChange={(event) => setDeleteCloudFiles(event.target.checked)}
+            />
+            同时删除网盘对应文件
+          </label>
           <button type="button" className="ghost-button danger" disabled={isPending} onClick={run}>
             {isPending ? <LoaderCircle size={13} className="spin" aria-hidden /> : null}
-            确认取消追踪
+            {deleteCloudFiles ? "确认取消并删除网盘文件" : "确认取消追踪"}
           </button>
           <button
             type="button"
@@ -99,6 +116,7 @@ export function UntrackButton({
           disabled={isPending}
           onClick={() => {
             setMessage(null);
+            setDeleteCloudFiles(false);
             setConfirming(true);
           }}
         >

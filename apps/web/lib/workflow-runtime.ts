@@ -72,6 +72,7 @@ import {
   provisionCategoryDirs,
   parsePan115Uid,
   createExecutorForBrand,
+  deleteUntrackedCloudFiles,
   getStorageBrand,
   isRegisteredStorageProvider,
   allowedResourceTypesForProviders,
@@ -103,6 +104,9 @@ import {
   type DriveSpaceInfo,
   type Account,
   type WorkflowScope,
+  type UntrackDeletionSnapshot,
+  type UntrackCloudDeleteTarget,
+  type UntrackCloudDeleteDriveResult,
   type MediaSearchCandidate,
   type MediaTitle,
   type NotificationEvent,
@@ -652,19 +656,73 @@ export function notificationWindowSince(): string {
   return new Date(Date.now() - NOTIFICATION_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
 }
 
-/** 取消追踪:解析当前工作区 scope 后委派仓库删除该剧/季的追踪记录(不碰网盘文件)。
- *  mediaKind 区分 movie/tv 命名空间(同一数字 id 可同时是电影和剧集)。 */
+/** 取消追踪:解析当前工作区 scope 后委派仓库删除该剧/季的追踪记录。
+ *  mediaKind 区分 movie/tv 命名空间(同一数字 id 可同时是电影和剧集)。
+ *
+ *  默认不碰网盘文件（纯应用侧忘记追踪）。传 `deleteCloudFiles: true` 时按
+ *  「先提交 DB、再逐盘删除云端目录」执行（见 untrack-cloud-delete.ts）：
+ *   - 单盘工作区锁死当前盘（忽略越权的 targetStorageIds）；
+ *   - 统一视图可用 targetStorageIds 只清理指定网盘（经账号网盘白名单校验）；
+ *   - 逐盘结果在 cloudDeletes 里返回，失败不影响其它盘，也不会让已提交的取消追踪回滚。 */
+export interface UntrackCloudDeleteSummary {
+  storageId: string;
+  provider: string;
+  label: string;
+  outcome: "deleted" | "already_absent" | "skipped_frozen" | "skipped_unverified_legacy" | "failed";
+  targetPath?: string;
+  error?: string;
+  authError?: boolean;
+}
+
+export interface UntrackTrackedTitleResult {
+  status: "untracked" | "not_found" | "in_flight";
+  removedSeasons: number;
+  /** Present only when deleteCloudFiles was requested and the untrack went through. */
+  cloudDeletes?: UntrackCloudDeleteSummary[];
+}
+
 export async function untrackTrackedTitle(
   tmdbId: number,
   storageId: string | undefined,
   mediaKind: "movie" | "tv",
   seasonNumber?: number,
-): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
+  options?: { deleteCloudFiles?: boolean; targetStorageIds?: string[] },
+): Promise<UntrackTrackedTitleResult> {
   const scope = await getActiveWorkspaceScope(storageId);
   const repo = getWorkflowRepository();
-  if (scope.connectedStorageId !== null) {
-    return repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber);
+  const deleteCloudFiles = options?.deleteCloudFiles === true;
+  const untrackOptions = deleteCloudFiles ? { deleteCloudFiles: true as const } : undefined;
+
+  // Target drives: a single-drive workspace is locked to that drive (a front-end
+  // targetStorageIds can never widen it); the unified view may narrow to the picked
+  // drives, validated against the account's own storages.
+  let allowedStorageIds: string[] | null = scope.connectedStorageId !== null ? [scope.connectedStorageId] : null;
+  if (scope.connectedStorageId === null && options?.targetStorageIds && options.targetStorageIds.length > 0) {
+    const owned = new Set((await repo.listConnectedStorages(scope.accountId)).map((s) => s.id));
+    const picked = options.targetStorageIds.filter((id) => owned.has(id));
+    if (picked.length === 0) {
+      return { status: "not_found", removedSeasons: 0 };
+    }
+    allowedStorageIds = picked;
   }
+
+  const pendingDeletions: Array<{ storageId: string; snapshot: UntrackDeletionSnapshot }> = [];
+
+  if (scope.connectedStorageId !== null) {
+    const res = await repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber, untrackOptions);
+    if (res.status !== "untracked") {
+      return res;
+    }
+    if (res.deletion) {
+      pendingDeletions.push({ storageId: scope.connectedStorageId, snapshot: res.deletion });
+    }
+    if (pendingDeletions.length === 0) {
+      return { status: res.status, removedSeasons: res.removedSeasons };
+    }
+    const cloudDeletes = await runUntrackCloudDeletes(scope.accountId, pendingDeletions);
+    return { status: res.status, removedSeasons: res.removedSeasons, cloudDeletes };
+  }
+
   const states = (await repo.listTrackedSeasonStates(scope)).filter(
     (state) =>
       state.title.tmdbId === tmdbId &&
@@ -686,7 +744,9 @@ export async function untrackTrackedTitle(
   if (hasActiveRun) {
     return { status: "in_flight", removedSeasons: 0 };
   }
-  const storageIds = [...new Set(states.map((s) => s.connectedStorageId))];
+  const storageIds = [...new Set(states.map((s) => s.connectedStorageId))].filter((sid) =>
+    sid === null ? allowedStorageIds === null : allowedStorageIds === null || allowedStorageIds.includes(sid),
+  );
   let removedSeasons = 0;
   for (const sid of storageIds) {
     const res = await repo.untrackTitle(
@@ -694,15 +754,117 @@ export async function untrackTrackedTitle(
       { accountId: scope.accountId, connectedStorageId: sid },
       mediaKind,
       seasonNumber,
+      untrackOptions,
     );
     if (res.status === "in_flight") {
-      return res;
+      return { status: "in_flight", removedSeasons };
     }
     if (res.status === "untracked") {
       removedSeasons += res.removedSeasons;
+      if (res.deletion && sid !== null) {
+        pendingDeletions.push({ storageId: sid, snapshot: res.deletion });
+      }
     }
   }
-  return { status: removedSeasons > 0 ? "untracked" : "not_found", removedSeasons };
+  if (removedSeasons === 0) {
+    return { status: "not_found", removedSeasons: 0 };
+  }
+  const cloudDeletes =
+    pendingDeletions.length > 0
+      ? await runUntrackCloudDeletes(scope.accountId, pendingDeletions)
+      : undefined;
+  return {
+    status: "untracked",
+    removedSeasons,
+    ...(cloudDeletes ? { cloudDeletes } : {}),
+  };
+}
+
+/** Run the cloud-side deletion of already-committed untracks, one drive at a time.
+ *  A drive that fails never aborts the others; caches are invalidated afterwards so
+ *  Virtual Emby / 网易爆米花 and the settings page see the new directory state. */
+async function runUntrackCloudDeletes(
+  accountId: string,
+  pending: ReadonlyArray<{ storageId: string; snapshot: UntrackDeletionSnapshot }>,
+): Promise<UntrackCloudDeleteSummary[]> {
+  const repo = getWorkflowRepository();
+  const storages = await repo.listConnectedStorages(accountId);
+  const storageById = new Map(storages.map((s) => [s.id, s]));
+  const targets: UntrackCloudDeleteTarget[] = [];
+  const results: UntrackCloudDeleteSummary[] = [];
+
+  for (const item of pending) {
+    const storage = storageById.get(item.storageId);
+    if (!storage) {
+      results.push({
+        storageId: item.storageId,
+        provider: "unknown",
+        label: item.storageId,
+        outcome: "skipped_frozen",
+      });
+      continue;
+    }
+    const base = { storageId: storage.id, provider: storage.provider, label: storage.label ?? storage.provider };
+    if (storage.status !== "active") {
+      results.push({ ...base, outcome: "skipped_frozen" });
+      continue;
+    }
+    const categoryCids = [storage.tvCid, storage.animeCid, storage.moviesCid].filter(
+      (cid): cid is string => Boolean(cid && cid.trim().length > 0),
+    );
+    let executor: StorageExecutor;
+    try {
+      executor = createScanExecutorForStorage(storage);
+    } catch (error) {
+      results.push({
+        ...base,
+        outcome: "failed",
+        error: (error instanceof Error ? error.message : String(error)).slice(0, 200),
+      });
+      continue;
+    }
+    // Seasons of the same work still tracked on this drive after the untrack — the
+    // work directory may only be removed when this is 0 (and it is an empty shell).
+    const remaining = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: storage.id })).filter(
+      (state) =>
+        state.title.tmdbId === item.snapshot.title.tmdbId &&
+        (state.title.type === "movie") === (item.snapshot.title.type === "movie"),
+    ).length;
+    targets.push({
+      storageId: storage.id,
+      provider: storage.provider,
+      label: base.label,
+      status: storage.status,
+      snapshot: item.snapshot,
+      categoryCids,
+      remainingTrackedSeasonsOnDrive: remaining,
+      executor,
+    });
+  }
+
+  let perDrive: UntrackCloudDeleteDriveResult[] = [];
+  if (targets.length > 0) {
+    const res = await deleteUntrackedCloudFiles({ targets });
+    perDrive = res.perDrive;
+  }
+
+  // The DB already changed; drop the Virtual Emby catalog + directory tree caches so
+  // the new directory state is served immediately.
+  try {
+    const proxy = await import("./virtual-emby-proxy");
+    proxy.getVirtualEmbyCatalogCache().invalidate(accountId);
+    proxy.getDirectoryTreeCache().clear();
+  } catch (error) {
+    console.warn(`[untrack] cache invalidation failed: ${String(error)}`);
+  }
+  for (const drive of perDrive) {
+    if (drive.outcome === "deleted") {
+      // Refresh the drive's cached free space in the background (best effort).
+      void resolveCachedDriveSpace(accountId, drive.storageId, "active", { forceRefresh: true }).catch(() => null);
+    }
+  }
+
+  return [...results, ...perDrive];
 }
 
 /** Resolve a global page's (通知/活动/设置) active workspace from its `?w` param.
