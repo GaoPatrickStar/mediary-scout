@@ -12,6 +12,7 @@ import { SearchForm } from "../components/search-form";
 import { SeasonRequestMenu } from "../components/season-request-menu";
 import { TrendingRow } from "../components/trending-row";
 import { ConnectNoticeBanner } from "../components/connect-notice-banner";
+import { FamilySharedLibrarySection } from "../components/family-library-state";
 import { GitHubNameplate } from "../components/github-nameplate";
 import type { TrendingKind } from "../lib/trending";
 import { getSearchView } from "../lib/search-page";
@@ -19,9 +20,12 @@ import { tmdbImageUrl } from "../lib/tmdb-image-url";
 import { getInProgressTitles, getLibraryWall } from "../lib/title-hub";
 import {
   ensureDemoSeeded,
+  getAccountConnectedStorages,
   getActiveWorkspaceScope,
+  getCurrentAccountSummary,
   getRegisteredDriveCount,
   getWorkflowRepository,
+  isMultiUserEnabled,
 } from "../lib/workflow-runtime";
 import { resolveConnectNoticeConditions } from "../lib/connect-notice-server";
 import { shouldShowConnectNotice } from "../lib/connect-notice";
@@ -461,15 +465,29 @@ async function LibrarySurface({ mediaType, filter, storageId }: { mediaType: str
   // A title still being fetched shows as a 获取中 placeholder, not (yet) a card.
   const wall = rawWall.filter((entry) => !inProgressIds.has(entry.tmdbId));
 
+  // In multi-user mode, non-owner viewers (including family members without own drives)
+  // view their authoritative family shared media state (S1/S2/S3/S4) without ever seeing
+  // owner drive-binding or acquisition prompts when they own no drives.
+  const multiUser = isMultiUserEnabled();
+  const me = multiUser ? await getCurrentAccountSummary() : null;
+  const isNonOwner = Boolean(multiUser && me && !me.isOwner);
+  const ownDrives = isNonOwner ? await getAccountConnectedStorages() : null;
+
   if (wall.length === 0 && inProgress.length === 0) {
+    if (isNonOwner && (ownDrives?.length ?? 0) === 0) {
+      return <FamilySharedLibrarySection isOwner={false} />;
+    }
     return (
-      <section className="library-surface">
-        <div className="quiet-state">
-          <Library size={24} aria-hidden />
-          <strong>媒体库还是空的</strong>
-          <span>去搜索页发起第一次获取吧。</span>
-        </div>
-      </section>
+      <>
+        <section className="library-surface">
+          <div className="quiet-state">
+            <Library size={24} aria-hidden />
+            <strong>媒体库还是空的</strong>
+            <span>去搜索页发起第一次获取吧。</span>
+          </div>
+        </section>
+        {isNonOwner ? <FamilySharedLibrarySection isOwner={false} compactWhenNone /> : null}
+      </>
     );
   }
 
@@ -477,17 +495,20 @@ async function LibrarySurface({ mediaType, filter, storageId }: { mediaType: str
   // anything else falls back to the rows overview.
   const category = mediaType === "movie" || mediaType === "tv" || mediaType === "anime" ? mediaType : null;
   return (
-    <section className="library-surface">
-      {inProgress.length > 0 ? <AcquiringPoller /> : null}
-      <LibraryQuickFind
-        wallEntries={wall}
-        inProgressTitles={inProgress}
-        storageId={storageId}
-        mode={category ? "category" : "home"}
-        mediaType={category ?? undefined}
-        filter={filter === "complete" || filter === "tracking" || filter === "partial" ? filter : "all"}
-      />
-    </section>
+    <>
+      <section className="library-surface">
+        {inProgress.length > 0 ? <AcquiringPoller /> : null}
+        <LibraryQuickFind
+          wallEntries={wall}
+          inProgressTitles={inProgress}
+          storageId={storageId}
+          mode={category ? "category" : "home"}
+          mediaType={category ?? undefined}
+          filter={filter === "complete" || filter === "tracking" || filter === "partial" ? filter : "all"}
+        />
+      </section>
+      {isNonOwner ? <FamilySharedLibrarySection isOwner={false} compactWhenNone /> : null}
+    </>
   );
 }
 

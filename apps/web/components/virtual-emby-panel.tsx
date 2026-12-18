@@ -393,11 +393,20 @@ export function VirtualEmbyPanel({
               115 / 123 / 光鸭 / 天翼走 <strong>302 直链</strong>（局域网与外网 Mediary Connect 均支持，零服务器流量）；夸克 / UC 走{" "}
               <strong>流式 Range 代理</strong>，仅在局域网内可用（外网隧道访问时自动隐藏）。同一影片多盘并存支持切换版本，某盘文件被删会自动故障转移，且巡检不会把你手动删掉的影片重新下回来。
             </p>
+            <p>
+              <strong>观看进度与身份隔离：</strong>
+              个人观看进度、已看状态与继续观看均按当前登录账号独立记录。
+              {isOwner
+                ? "家庭成员使用各自账号与个人令牌接入，仅能访问你授予的共享网盘内容。"
+                : "本页仅展示你自己的接入地址与个人访问令牌，不包含站主网盘凭据；可见片库以当前有效家庭共享授权为准。"}
+            </p>
           </div>
         </div>
       ) : (
         <p className="panel-note" style={{ marginTop: 10 }}>
-          开启后，无需安装 Emby、无需配置 STRM 或 CloudDrive2/rclone 挂载、无需扫库：直接用网易爆米花 / Infuse / VidHub 连接本机即可看你六个网盘里的全部影视。
+          {isOwner
+            ? "开启后，无需安装 Emby、无需配置 STRM 或 CloudDrive2/rclone 挂载、无需扫库：直接用网易爆米花 / Infuse / VidHub 连接本机即可看你六个网盘里的全部影视。"
+            : "内置虚拟 Emby 服务尚未开启，请联系资源拥有者开启后即可使用个人账号与令牌接入观看。"}
         </p>
       )}
 

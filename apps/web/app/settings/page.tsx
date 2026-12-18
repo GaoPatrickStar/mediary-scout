@@ -39,6 +39,8 @@ import { PatrolNowButton } from "../../components/patrol-now-button";
 import { SettingsTabs } from "../../components/settings-tabs";
 import { PasswordChangeForm } from "../../components/password-change-form";
 import { AccountAdminPanel } from "../../components/account-admin-panel";
+import { FamilySharePanel } from "../../components/family-share-panel";
+import { FAMILY_PANEL_COPY } from "../../lib/family-share-copy";
 import { RemoteAccessSection } from "../../components/settings/remote-access-section";
 import { UpdateSection } from "../../components/settings/update-section";
 import { GitHubNameplate } from "../../components/github-nameplate";
@@ -205,6 +207,9 @@ export default function SettingsPage({
                   <Suspense fallback={null}>
                     <AccountManagementSection />
                   </Suspense>
+                  <Suspense fallback={null}>
+                    <FamilyShareSection />
+                  </Suspense>
                 </>
               }
               // Fallback is null, not a skeleton: a skeleton element would stream
@@ -291,6 +296,38 @@ async function AccountManagementSection() {
         </div>
       </div>
       <AccountAdminPanel accounts={accounts} />
+    </section>
+  );
+}
+
+async function FamilyShareSection() {
+  // connection() FIRST: cacheComponents would otherwise prerender this at build time
+  // (multi-user off) and bake it as null → never shows in production multi-user.
+  await connection();
+  if (!isMultiUserEnabled()) return null;
+  const me = await getCurrentAccountSummary();
+  if (!me?.isOwner) return null;
+  const drives = await getAccountConnectedStorages();
+  const ownerDrives = drives.map((drive) => ({
+    id: drive.id,
+    label: drive.label?.trim() || providerLabel(drive.provider),
+    provider: drive.provider,
+    providerLabel: providerLabel(drive.provider),
+    maskedUid: maskProviderUid(drive.providerUid),
+    status: drive.status,
+  }));
+  return (
+    <section id="family-sharing" className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
+      <div className="panel-header">
+        <div>
+          <h2 className="panel-title">
+            <Users size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+            {FAMILY_PANEL_COPY.sectionTitle}
+          </h2>
+          <p className="panel-note">{FAMILY_PANEL_COPY.sectionNote}</p>
+        </div>
+      </div>
+      <FamilySharePanel ownerDrives={ownerDrives} />
     </section>
   );
 }

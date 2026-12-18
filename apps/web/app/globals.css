@@ -6217,3 +6217,390 @@ select.setting-control {
   color: var(--danger, #ff8078);
   background: color-mix(in srgb, var(--text) 8%, transparent);
 }
+
+/* ---------- family sharing (owner management + member library states) ---------- */
+
+.family-share-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.family-stack-sm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.family-share-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.family-share-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.family-subsection {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--divider);
+}
+
+.family-subsection-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.family-subsection-head h3 {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.family-inline-form,
+.family-grant-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.family-inline-form .setting-control,
+.family-grant-bar .setting-control {
+  flex: 1 1 180px;
+  min-width: 160px;
+}
+
+.family-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-card);
+  font-size: 13px;
+  line-height: 1.5;
+  background: var(--bg-raised);
+  border: 1px solid var(--divider);
+  border-left-width: 3px;
+  color: var(--text-soft);
+}
+
+.family-banner svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.family-banner.tone-success {
+  border-left-color: var(--accent);
+}
+.family-banner.tone-success svg {
+  color: var(--accent);
+}
+
+.family-banner.tone-info {
+  border-left-color: var(--info);
+}
+.family-banner.tone-info svg {
+  color: var(--info);
+}
+
+.family-banner.tone-warning {
+  border-left-color: var(--warning);
+}
+.family-banner.tone-warning svg {
+  color: var(--warning);
+}
+
+.family-banner.tone-danger,
+.family-banner.tone-error {
+  border-left-color: var(--negative);
+}
+.family-banner.tone-danger svg,
+.family-banner.tone-error svg {
+  color: var(--negative);
+}
+
+.family-op-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.family-op-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  background: var(--bg-raised);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-left-width: 3px;
+}
+
+.family-op-card.tone-info {
+  border-left-color: var(--info);
+}
+.family-op-card.tone-info .family-op-icon {
+  color: var(--info);
+}
+
+.family-op-card.tone-danger {
+  border-left-color: var(--negative);
+}
+.family-op-card.tone-danger .family-op-icon {
+  color: var(--negative);
+}
+
+.family-op-card.tone-warning {
+  border-left-color: var(--warning);
+}
+.family-op-card.tone-warning .family-op-icon {
+  color: var(--warning);
+}
+
+.family-op-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.family-op-icon {
+  flex: none;
+  margin-top: 2px;
+}
+
+.family-op-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.family-op-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.family-op-detail {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.family-op-meta {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.family-op-dismiss {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-faint);
+  padding: 4px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex: none;
+}
+
+.family-op-dismiss:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.family-op-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-left: 26px;
+}
+
+/* Native <dialog> for two-step revoke confirmation */
+.family-dialog {
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  color: var(--text);
+  box-shadow: var(--shadow-heavy);
+  max-width: min(480px, calc(100vw - 32px));
+  width: 100%;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.family-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.65);
+}
+
+.family-dialog-panel {
+  padding: 22px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.family-dialog-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.family-dialog-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.family-dialog-copy p {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+.family-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.family-danger-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 18px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--negative);
+  color: #121212;
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+  transition: opacity 0.15s ease, transform 0.1s ease;
+}
+
+.family-danger-button:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.family-danger-button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.family-danger-button:focus-visible,
+.family-op-dismiss:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Member family shared library view */
+.family-library-surface {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.family-grant-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.family-grant-tabs .filter-pill {
+  border: 0;
+  cursor: pointer;
+}
+
+.family-grant-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.family-media-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+.family-media-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border-radius: var(--radius-card);
+  background: var(--bg-surface);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.family-media-card:hover {
+  background: var(--bg-raised);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.family-media-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.family-media-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background: rgba(30, 215, 96, 0.14);
+  color: var(--accent);
+}
+
+.family-media-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.family-media-meta {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.family-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding-top: 8px;
+}
