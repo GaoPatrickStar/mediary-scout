@@ -1,0 +1,14 @@
+{
+  "scope": ["apps/web/lib/family-share-store.ts", "apps/web/lib/family-share-service.ts"],
+  "passed": true,
+  "security_concerns": [],
+  "logic_errors": [],
+  "suggestions": [
+    "获得独立测试授权后验证含排队的一秒读取截止、提交未知/确认回滚、并发幂等、重启重放、稳定 grantId 与 BIGINT 上限。",
+    "成员创建请求的密码 HMAC 密钥必须来自跨进程、跨重启稳定的已有可信来源。",
+    "进度调用方必须使用传入事务核对实际媒体 owner/storage，并将认证 viewerId 写入 progress.account_id；需在整合审查确认。"
+  ],
+  "reviewRecord": "deleg_3e158031 独立静态审查，父代理落盘；非密码学签名。",
+  "excludedScope": "未读取在途 Emby/stream 文件，本结论不代表完整集成、正式 QA、测试或镜像准出。",
+  "dynamicActionsExecuted": false
+}

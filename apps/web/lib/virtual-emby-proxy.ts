@@ -380,6 +380,7 @@ async function refreshLinkWithBudget(input: {
   }
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   try {
+    if (refreshController.signal.aborted) throw refreshController.signal.reason ?? new Error(input.abortMessage);
     const refreshPromise = input.resolveFreshLink(refreshController.signal);
     // Prevent unhandled rejections if timeout/abort wins the race while the resolver finishes later.
     refreshPromise.catch(() => undefined);
@@ -411,6 +412,8 @@ export async function streamProxiedDownload(input: {
   method: string;
   rangeHeader: string | null;
   signal?: AbortSignal;
+  /** A shared stream is cancellable independently of reads and downstream demand. */
+  outputGate?: { assertOpen(): void };
   link: DriveDownloadLink;
   storageId: string;
   fileId: string;
@@ -543,6 +546,11 @@ export async function streamProxiedDownload(input: {
     true,
     input.signal,
   );
+  try { input.outputGate?.assertOpen(); } catch (error) {
+    firstAttempt.controller.abort(error); firstAttempt.cleanup();
+    void firstAttempt.upstream.body?.cancel(error).catch(() => undefined);
+    throw error;
+  }
   activeLink = firstAttempt.link;
   const { upstream, controller, cleanup } = firstAttempt;
 
@@ -838,6 +846,7 @@ export async function streamProxiedDownload(input: {
             let offset = 0;
             for (;;) {
               const { done, value } = await reader.read();
+              input.outputGate?.assertOpen();
               if (done) break;
               if (!value || value.byteLength === 0) continue;
               if (offset + value.byteLength > expectedSpan) {
@@ -900,6 +909,7 @@ export async function streamProxiedDownload(input: {
                     prefetched.length = 0;
                     throw error;
                   }
+                  input.outputGate?.assertOpen();
                   if (cancelled) {
                     return;
                   }
@@ -910,6 +920,7 @@ export async function streamProxiedDownload(input: {
                   }
                   nextByte = chunk.end + 1;
                   fillPrefetch();
+                  input.outputGate?.assertOpen();
                   streamController.enqueue(chunk.data);
                   return;
                 }
@@ -921,6 +932,7 @@ export async function streamProxiedDownload(input: {
               }
               const reader = currentReader!;
               const { done, value } = await reader.read();
+              input.outputGate?.assertOpen();
               if (done) {
                 const leftover = currentChunkRemaining;
                 if (leftover > 0) {
@@ -947,6 +959,7 @@ export async function streamProxiedDownload(input: {
                 throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN exceeded declared sub-range length");
               }
               currentChunkRemaining -= value.byteLength;
+              input.outputGate?.assertOpen();
               streamController.enqueue(value);
               return;
             }
@@ -1001,11 +1014,13 @@ export async function streamProxiedDownload(input: {
     async pull(streamController) {
       try {
         const { done, value } = await reader.read();
+        input.outputGate?.assertOpen();
         if (done) {
           cleanup();
           streamController.close();
           return;
         }
+        input.outputGate?.assertOpen();
         streamController.enqueue(value);
       } catch (error) {
         controller.abort(error);
@@ -1076,6 +1091,8 @@ function detectUtf16Encoding(chunks: readonly Uint8Array[]): "utf-16le" | "utf-1
 export async function streamProxiedSubtitle(input: {
   method: string;
   signal?: AbortSignal;
+  /** A shared stream is cancellable independently of reads and downstream demand. */
+  outputGate?: { assertOpen(): void };
   link: DriveDownloadLink;
   storageId: string;
   fileId: string;
@@ -1227,7 +1244,7 @@ export async function streamProxiedSubtitle(input: {
     detectBom: boolean;
   }): Promise<Response> => {
     const activeBuffered = globalForVirtualEmby.__mediaryActiveBufferedSubtitles ?? 0;
-    if (activeBuffered >= MAX_CONCURRENT_BUFFERED_SUBTITLES) {
+    if (!input.outputGate && activeBuffered >= MAX_CONCURRENT_BUFFERED_SUBTITLES) {
       stopReadTimer();
       await reader.cancel().catch(() => undefined);
       try {
@@ -1298,6 +1315,7 @@ export async function streamProxiedSubtitle(input: {
       if (!opts.initialDone) {
         while (true) {
           const { done, value } = await reader.read();
+          input.outputGate?.assertOpen();
           if (done) break;
           if (!value || value.byteLength === 0) continue;
           rawTotal += value.byteLength;
@@ -1387,6 +1405,7 @@ export async function streamProxiedSubtitle(input: {
     const minPeekBytes = input.isText ? 2 : 1;
     while (totalRead < minPeekBytes) {
       const { done, value } = await reader.read();
+      input.outputGate?.assertOpen();
       if (done) {
         initialDone = true;
         break;
@@ -1467,6 +1486,7 @@ export async function streamProxiedSubtitle(input: {
           const chunk = initialChunks[pendingIndex]!;
           pendingIndex += 1;
           if (chunk.byteLength > 0) {
+            input.outputGate?.assertOpen();
             streamController.enqueue(chunk);
             return;
           }
@@ -1478,6 +1498,7 @@ export async function streamProxiedSubtitle(input: {
         }
         while (true) {
           const { done, value } = await reader.read();
+          input.outputGate?.assertOpen();
           if (done) {
             initialDone = true;
             if (totalRead !== declaredLen) {
@@ -1501,6 +1522,7 @@ export async function streamProxiedSubtitle(input: {
             streamController.error(err);
             return;
           }
+          input.outputGate?.assertOpen();
           streamController.enqueue(value);
           return;
         }

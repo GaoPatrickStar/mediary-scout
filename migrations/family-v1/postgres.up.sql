@@ -1,4 +1,4 @@
-BEGIN;
+-- apply.mjs owns BEGIN/COMMIT and reports uncertain commit outcomes.
 SET LOCAL lock_timeout = '1s';
 SET LOCAL statement_timeout = '10s';
 CREATE TABLE IF NOT EXISTS family_schema_migrations (version text PRIMARY KEY, applied_at text NOT NULL);
@@ -92,4 +92,3 @@ CREATE TRIGGER family_account_guard BEFORE UPDATE ON accounts FOR EACH ROW EXECU
 DROP TRIGGER IF EXISTS family_grant_guard ON family_share_grants;
 CREATE TRIGGER family_grant_guard BEFORE INSERT OR UPDATE ON family_share_grants FOR EACH ROW EXECUTE FUNCTION family_validate_grant();
 INSERT INTO family_schema_migrations(version,applied_at) VALUES ('family-v1',to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) ON CONFLICT(version) DO NOTHING;
-COMMIT;

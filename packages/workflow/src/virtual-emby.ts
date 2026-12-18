@@ -153,6 +153,28 @@ export async function ensureVirtualEmbyToken(
 const SCOPED_PLAYBACK_TOKEN_PREFIX = "pt_";
 const DEFAULT_PLAYBACK_TOKEN_TTL_SECONDS = 6 * 60 * 60; // 6 hours
 
+export interface VirtualEmbyFamilyPlaybackBinding {
+  storageId: string;
+  fileId: string;
+  grantId: string;
+  grantVersion: string;
+}
+
+/** Extraction is NOT authentication; callers must verify the HMAC first. */
+export function extractVirtualEmbyPlaybackBinding(token: string): VirtualEmbyFamilyPlaybackBinding | null {
+  if (!token.startsWith(SCOPED_PLAYBACK_TOKEN_PREFIX) || token.length > 4096) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(token.slice(3).split(".")[0] ?? "", "base64url").toString("utf8")) as unknown;
+    if (!isRecord(payload) || !isRecord(payload["f"])) return null;
+    const f = payload["f"];
+    if (typeof f["storageId"] !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(f["storageId"]) ||
+      typeof f["fileId"] !== "string" || !f["fileId"] ||
+      typeof f["grantId"] !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(f["grantId"]) ||
+      typeof f["grantVersion"] !== "string" || !/^[1-9][0-9]{0,18}$/.test(f["grantVersion"]) || BigInt(f["grantVersion"]) > 9223372036854775807n) return null;
+    return { storageId: f["storageId"], fileId: f["fileId"], grantId: f["grantId"], grantVersion: f["grantVersion"] };
+  } catch { return null; }
+}
+
 /** Mint a short-lived, item-scoped playback token signed with the account's Emby master token.
  *  Accepted ONLY on stream/download routes for that exact `itemId`, and automatically revoked
  *  whenever the account's master Emby token is regenerated. */
@@ -162,11 +184,13 @@ export function createVirtualEmbyPlaybackToken(input: {
   masterToken: string;
   nowMs?: number;
   ttlSeconds?: number;
+  /** A family token is inseparable from the actual playable copy and grant snapshot. */
+  family?: VirtualEmbyFamilyPlaybackBinding;
 }): string {
   const nowSec = Math.floor((input.nowMs ?? Date.now()) / 1000);
   const exp = nowSec + (input.ttlSeconds ?? DEFAULT_PLAYBACK_TOKEN_TTL_SECONDS);
   const payloadB64 = Buffer.from(
-    JSON.stringify({ a: input.accountId, i: input.itemId, e: exp }),
+    JSON.stringify({ a: input.accountId, i: input.itemId, e: exp, ...(input.family ? { f: input.family } : {}) }),
     "utf8",
   ).toString("base64url");
   const sig = createHmac("sha256", input.masterToken).update(payloadB64).digest("base64url");
@@ -178,6 +202,10 @@ export async function verifyVirtualEmbyPlaybackToken(input: {
   token: string;
   itemId: string;
   nowMs?: number;
+  isAccountEnabled?: (accountId: string) => Promise<boolean>;
+  verifyFamilyBinding?: (accountId: string, binding: VirtualEmbyFamilyPlaybackBinding | null) => Promise<boolean>;
+  /** Internal hook receives exactly the master token used for a valid HMAC. */
+  onMasterTokenVerified?: (accountId: string, masterToken: string) => void;
 }): Promise<Account | null> {
   if (!input.token.startsWith(SCOPED_PLAYBACK_TOKEN_PREFIX)) return null;
   const body = input.token.slice(SCOPED_PLAYBACK_TOKEN_PREFIX.length);
@@ -204,6 +232,10 @@ export async function verifyVirtualEmbyPlaybackToken(input: {
   if (!storedMasterToken) return null;
   const expectedSig = createHmac("sha256", storedMasterToken).update(payloadB64).digest("base64url");
   if (!safeTokenEquals(sig, expectedSig)) return null;
+  input.onMasterTokenVerified?.(accountId, storedMasterToken);
+  if (input.isAccountEnabled && !(await input.isAccountEnabled(accountId))) return null;
+  const binding = extractVirtualEmbyPlaybackBinding(input.token);
+  if (input.verifyFamilyBinding && !(await input.verifyFamilyBinding(accountId, binding))) return null;
   return input.repo.getAccountById(accountId);
 }
 
@@ -375,6 +407,13 @@ export interface VirtualEmbyContext {
   /** Optional short-TTL single-flight catalog cache to coalesce concurrent player sync requests
    *  (e.g. VidHub/Yamby issuing 8-12 parallel Views/Items/Latest/Resume calls on launch). */
   catalogCache?: VirtualEmbyCatalogCache;
+  /** Supplied only after the explicit family schema migration. */
+  isAccountEnabled?: (accountId: string) => Promise<boolean>;
+  protectImages?: boolean;
+  onlyMediaSource?: boolean;
+  familyPlaybackBinding?: (storageId: string, fileId: string) => VirtualEmbyFamilyPlaybackBinding;
+  verifyFamilyBinding?: (accountId: string, binding: VirtualEmbyFamilyPlaybackBinding | null) => Promise<boolean>;
+  withPlaybackProgress?: (itemId: string, mediaSourceId: string | undefined, fn: (repo: WorkflowRepository) => Promise<VirtualEmbyResult>) => Promise<VirtualEmbyResult>;
 }
 
 export interface VirtualEmbyTmdbImageRef {
@@ -899,7 +938,7 @@ function sortPlayableCopies(
 
 // ── Catalog Builder ──────────────────────────────────────────────────────────
 
-async function loadAccountCatalog(
+export async function loadAccountCatalog(
   repo: WorkflowRepository,
   accountId: string,
   options?: { allowProxyStreams?: boolean },
@@ -1394,7 +1433,7 @@ export async function loadVirtualEmbySettingsSummary(
  *  Keeps all connected drives (including proxy-only Quark/UC) so `handleVideoStream` can
  *  distinguish "item missing (404)" from "item exists only on proxy-only drive during remote
  *  access (403)" without calling the proxy drive's API. */
-async function loadPlayableCopiesForItem(
+export async function loadPlayableCopiesForItem(
   repo: WorkflowRepository,
   accountId: string,
   itemId: string,
@@ -1562,6 +1601,7 @@ function buildMediaSourceDto(
   durationTicks: number,
   nowMs?: number,
   directoryMeta?: CopyDirectoryMetadata,
+  familyPlaybackBinding?: VirtualEmbyContext["familyPlaybackBinding"],
 ): Record<string, unknown> {
   const msId = encodeEmbyMediaSourceId(copy.storage.id, copy.fileId);
   const labelParts = [`[${shortBrandLabel(copy.storage)}]`];
@@ -1577,6 +1617,7 @@ function buildMediaSourceDto(
     accountId,
     itemId,
     masterToken,
+    ...(familyPlaybackBinding ? { family: familyPlaybackBinding(copy.storage.id, copy.fileId) } : {}),
     ...(nowMs !== undefined ? { nowMs } : {}),
   });
   const streamPath = `/emby/Videos/${itemId}/stream?Static=true&MediaSourceId=${encodeURIComponent(msId)}&api_key=${encodeURIComponent(playbackToken)}`;
@@ -1859,6 +1900,7 @@ interface DtoContext {
   accountId: string;
   token: string;
   nowMs: number;
+  familyPlaybackBinding?: VirtualEmbyContext["familyPlaybackBinding"];
 }
 
 function buildMovieDto(
@@ -1877,6 +1919,7 @@ function buildMovieDto(
       durationTicks,
       dtoCtx.nowMs,
       metadataByCopyKey?.get(`${c.storage.id}::${c.fileId}`),
+      dtoCtx.familyPlaybackBinding,
     ),
   );
   const firstMeta = movie.copies[0]
@@ -2009,6 +2052,7 @@ function buildEpisodeDto(
       durationTicks,
       dtoCtx.nowMs,
       metadataByCopyKey?.get(`${c.storage.id}::${c.fileId}`),
+      dtoCtx.familyPlaybackBinding,
     ),
   );
   const firstMeta = episode.copies[0]
@@ -2156,11 +2200,12 @@ export async function handleVirtualEmbyRequest(
   }
 
   if (method === "POST" && lower[0] === "users" && lower[1] === "authenticatebyname") {
-    return handleAuthenticateByName(req, ctx.repository, serverId, ctx.loginThrottle);
+    return handleAuthenticateByName(req, ctx.repository, serverId, ctx.loginThrottle, ctx.isAccountEnabled);
   }
 
-  // Image redirects (Emby clients frequently fetch posters without sending auth headers)
+  // Preserve legacy public posters only when the family schema is not enabled.
   if (
+    !ctx.protectImages &&
     (method === "GET" || method === "HEAD") &&
     lower[0] === "items" &&
     segments[1] &&
@@ -2228,6 +2273,8 @@ export async function handleVirtualEmbyRequest(
         token,
         itemId: segments[1],
         nowMs,
+        ...(ctx.isAccountEnabled ? { isAccountEnabled: ctx.isAccountEnabled } : {}),
+        ...(ctx.verifyFamilyBinding ? { verifyFamilyBinding: ctx.verifyFamilyBinding } : {}),
       });
     }
   } else {
@@ -2243,6 +2290,17 @@ export async function handleVirtualEmbyRequest(
     };
   }
 
+  if (ctx.isAccountEnabled && !(await ctx.isAccountEnabled(account.id))) {
+    return { kind: "json", status: 401, body: { error: "Account is disabled" } };
+  }
+  const suppliedUserIds = [...req.query.entries()].filter(([key]) => key.toLowerCase() === "userid").map(([, value]) => value);
+  if (isRecord(req.body)) {
+    for (const [key, value] of Object.entries(req.body)) if (key.toLowerCase() === "userid") suppliedUserIds.push(String(value));
+  }
+  if (lower[0] === "users" && segments[1]) suppliedUserIds.push(segments[1]);
+  if (suppliedUserIds.some((id) => id !== embyUserIdForAccount(account!.id))) {
+    return { kind: "json", status: 404, body: { error: "User not found" } };
+  }
   const allowProxyStreams = ctx.allowProxyStreams ?? true;
 
   // Fast path for media stream/download requests: resolve only the requested item's
@@ -2251,7 +2309,12 @@ export async function handleVirtualEmbyRequest(
     const itemId = segments[1];
     const mediaSourceId = req.query.get("MediaSourceId") ?? req.query.get("mediaSourceId") ?? undefined;
     const userAgent = req.headers.get("user-agent") ?? undefined;
-    const copies = await loadPlayableCopiesForItem(ctx.repository, account.id, itemId);
+    let copies = await loadPlayableCopiesForItem(ctx.repository, account.id, itemId);
+    if (ctx.familyPlaybackBinding && mediaSourceId) {
+      const source = decodeEmbyMediaSourceId(mediaSourceId);
+      if (!source || !copies.some((copy) => copy.storage.id === source.storageId && copy.fileId === source.fileId)) return { kind: "empty", status: 404 };
+      if (ctx.onlyMediaSource) copies = copies.filter((copy) => copy.storage.id === source.storageId && copy.fileId === source.fileId);
+    }
     return handleVideoStream(
       copies,
       itemId,
@@ -2369,7 +2432,10 @@ export async function handleVirtualEmbyRequest(
       if (lower[2] === "ping") {
         return { kind: "empty", status: 204 };
       }
-      const res = await handlePlaybackReport(lower[2] ?? "start", req.body, account.id, ctx.repository, nowIso);
+      const reportBody = isRecord(req.body) ? req.body : {};
+      const res = ctx.withPlaybackProgress
+        ? await ctx.withPlaybackProgress(String(reportBody["ItemId"] ?? reportBody["itemId"] ?? ""), progressMediaSource(req, reportBody), (repo) => handlePlaybackReport(lower[2] ?? "start", req.body, account!.id, repo, nowIso))
+        : await handlePlaybackReport(lower[2] ?? "start", req.body, account.id, ctx.repository, nowIso);
       ctx.catalogCache?.invalidate(account.id);
       return res;
     }
@@ -2384,7 +2450,9 @@ export async function handleVirtualEmbyRequest(
       ItemId: segments[3],
       ...(req.query.get("positionTicks") ? { PositionTicks: Number(req.query.get("positionTicks")) } : {}),
     };
-    const res = await handlePlaybackReport(phase, mergedBody, account.id, ctx.repository, nowIso);
+    const res = ctx.withPlaybackProgress
+      ? await ctx.withPlaybackProgress(segments[3], progressMediaSource(req, bodyObj), (repo) => handlePlaybackReport(phase, mergedBody, account!.id, repo, nowIso))
+      : await handlePlaybackReport(phase, mergedBody, account.id, ctx.repository, nowIso);
     ctx.catalogCache?.invalidate(account.id);
     return res;
   }
@@ -2392,7 +2460,9 @@ export async function handleVirtualEmbyRequest(
   // Mark Played / Unplayed: POST/DELETE /Users/{uid}/PlayedItems/{itemId}
   if (lower[0] === "users" && lower[2] === "playeditems" && segments[3]) {
     if (method === "POST" || method === "DELETE") {
-      const res = await handleSetPlayed(segments[3], method === "POST", account.id, ctx.repository, nowIso);
+      const res = ctx.withPlaybackProgress
+        ? await ctx.withPlaybackProgress(segments[3], progressMediaSource(req, isRecord(req.body) ? req.body : {}), (repo) => handleSetPlayed(segments[3]!, method === "POST", account!.id, repo, nowIso))
+        : await handleSetPlayed(segments[3], method === "POST", account.id, ctx.repository, nowIso);
       ctx.catalogCache?.invalidate(account.id);
       return res;
     }
@@ -2470,7 +2540,20 @@ export async function handleVirtualEmbyRequest(
       : loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams }),
     ensureVirtualEmbyImageSecret(ctx.repository),
   ]);
-  const dtoCtx: DtoContext = { serverId, imageSecret, accountId: account.id, token, nowMs };
+  const dtoCtx: DtoContext = { serverId, imageSecret, accountId: account.id, token, nowMs,
+    ...(ctx.familyPlaybackBinding ? { familyPlaybackBinding: ctx.familyPlaybackBinding } : {}) };
+
+  if (ctx.protectImages && (method === "GET" || method === "HEAD") && lower[0] === "items" && segments[1] && lower[2] === "images" && segments[3]) {
+    const ref = parseEmbyItemId(segments[1]);
+    if (!ref || (ref.kind === "person"
+      ? ![...catalog.movies, ...catalog.tvSeries, ...catalog.animeSeries].some((item) => item.enrichment?.people.some((person) => person.id === ref.personId))
+      : !findSingleItemDto(catalog, segments[1], dtoCtx))) return { kind: "empty", status: 404 };
+    if (ref.kind === "library") {
+      const items = ref.library === "movies" ? catalog.movies : seriesForLibrary(catalog, ref.library);
+      if (items.length === 0 || issueLibraryCoverTag(serverId, imageSecret, ref.library, pickLibraryCoverPath(items) ?? "") !== (req.query.get("tag") ?? req.query.get("Tag"))) return { kind: "empty", status: 404 };
+    }
+    return handleItemImageRequest(segments[1], segments[3], ctx.repository, ctx.tmdbImageBaseUrl ?? DEFAULT_TMDB_IMAGE_BASE, { serverId, nowMs, ...((req.query.get("tag") ?? req.query.get("Tag")) ? { tag: (req.query.get("tag") ?? req.query.get("Tag"))! } : {}) });
+  }
 
   // Views / MediaFolders / VirtualFolders
   if (
@@ -2902,6 +2985,11 @@ export async function handleVirtualEmbyRequest(
   };
 }
 
+function progressMediaSource(req: VirtualEmbyRequest, body: Record<string, unknown>): string | undefined {
+  const value = body["MediaSourceId"] ?? body["mediaSourceId"] ?? req.query.get("MediaSourceId") ?? req.query.get("mediaSourceId");
+  return typeof value === "string" ? value : undefined;
+}
+
 // ── Endpoint Sub-Handlers ────────────────────────────────────────────────────
 
 async function handleAuthenticateByName(
@@ -2909,6 +2997,7 @@ async function handleAuthenticateByName(
   repo: WorkflowRepository,
   serverId: string,
   loginThrottle?: VirtualEmbyLoginThrottle,
+  isAccountEnabled?: (accountId: string) => Promise<boolean>,
 ): Promise<VirtualEmbyResult> {
   const body = isRecord(req.body) ? req.body : {};
   const username = String(body["Username"] ?? body["username"] ?? "").trim();
@@ -2955,8 +3044,13 @@ async function handleAuthenticateByName(
     return { kind: "json", status: 401, body: { error: "Invalid username or password" } };
   }
 
+  if (isAccountEnabled && !(await isAccountEnabled(account.id))) {
+    loginThrottle?.recordFailure(req.headers, throttleIdentity);
+    return { kind: "json", status: 401, body: { error: "Invalid username or password" } };
+  }
   loginThrottle?.recordSuccess(req.headers, throttleIdentity);
   const accessToken = await ensureVirtualEmbyToken(repo, account.id);
+  if (isAccountEnabled && !(await isAccountEnabled(account.id))) return { kind: "json", status: 401, body: { error: "Account is disabled" } };
   const clientInfo = parseClientHeader(req.headers);
   const userDto = buildUserDto(account, serverId);
   return {
@@ -3172,6 +3266,7 @@ async function handlePlaybackInfo(
           durationTicks,
           dtoCtx.nowMs,
           metadataByCopyKey.get(`${c.storage.id}::${c.fileId}`),
+          dtoCtx.familyPlaybackBinding,
         ),
       ),
       PlaySessionId: randomUUID().replace(/-/g, ""),
@@ -3508,11 +3603,11 @@ async function handleVideoStream(
       body: { error: "Media file no longer exists on any connected drive" },
     };
   }
-  const message = lastError instanceof Error ? lastError.message : String(lastError ?? "upstream error");
   return {
     kind: "json",
     status: 502,
-    body: { error: `Failed to resolve cloud drive stream: ${message}` },
+    // Provider error text may contain signed URLs or credentials.
+    body: { error: "Failed to resolve cloud drive stream" },
   };
 }
 

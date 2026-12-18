@@ -1,0 +1,27 @@
+{
+  "scope": "家庭 API / D7 迁移及 Emby / 代理流集成的五项初审阻塞定点整改",
+  "baselineCommit": "7abc9cabd9043908f25edede8de76c9314db84f5",
+  "reviews": [
+    {
+      "area": "Emby 与可撤销流",
+      "passed": true,
+      "security_concerns": [],
+      "logic_errors": [],
+      "resolved": ["上游错误正文脱敏", "已认证主 Token 代际绑定及禁用恢复 ABA 防护"],
+      "record": "deleg_99b01917"
+    },
+    {
+      "area": "家庭 API 与网页登录",
+      "passed": true,
+      "security_concerns": [],
+      "logic_errors": [],
+      "resolved": ["请求验证异常不提升为站主", "实际 Host 同源校验", "成员禁用历史重放无取消副作用"],
+      "record": "deleg_f7af75d6"
+    }
+  ],
+  "finalTreeVerification": "父代理已确认定点修复与 family-share-token.ts 均已纳入暂存区，没有临时 node_modules 链接，没有未暂存源码修改。",
+  "compatibilityRestore": "复审后按旧 Emby 兼容要求恢复公共 context 的旧 TMDB 海报路径，仅认证家庭成员 context 收紧图片；详见 family-accounts-compatibility-note-v1.0.md。此兼容修复须由小心超人的正式 commit diff 审查核对，不将前述限域复审扩大为整体 QA 签字。",
+  "dynamicActionsExecuted": false,
+  "releaseGate": "小心超人正式静态签字、宅博士锁定业务 SHA、用户候选实例确认及测试授权之前，不启动候选构建或动态验证。",
+  "signature": "父代理整理独立静态复审结果，非密码学签名。"
+}

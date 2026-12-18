@@ -82,6 +82,8 @@ RUN npm run build:web
 # Verify the exact runner filesystem in the builder. The verifier itself and its
 # fault literals never enter release image layers. Missing candidate paths fail
 # closed, including when backend integration is incomplete.
+# FAMILY_BUILD_MODE is an intentional, non-secret runtime image identity file:
+# release/candidate. It is evidence only, not an injection switch or ENV flag.
 RUN mkdir -p /app/runner-root/apps/web/.next /app/runner-root/scripts \
     && cp -a /app/apps/web/.next/standalone/. /app/runner-root/ \
     && cp -a /app/apps/web/.next/static /app/runner-root/apps/web/.next/static \

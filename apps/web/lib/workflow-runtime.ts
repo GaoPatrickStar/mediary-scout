@@ -280,7 +280,10 @@ export async function loginAccount(
 
   const hash = account?.passwordHash || DUMMY_HASH;
   const valid = await verifyPassword(password, hash);
-  if (!account || !valid || account.passwordHash.length === 0) {
+  const familyAccount = account
+    ? await (await import("./family-share-service")).getFamilyAccount(account.id)
+    : null;
+  if (!account || !valid || account.passwordHash.length === 0 || !familyAccount || familyAccount.isDisabled) {
     recordLoginFailure(key, now);
     return {
       ok: false,
@@ -572,6 +575,8 @@ export async function resolveSessionAccountId(signedCookie: string): Promise<str
   if (!session || isSessionExpired(session.expiresAt, new Date().toISOString())) {
     return null;
   }
+  const account = await (await import("./family-share-service")).getFamilyAccount(session.accountId);
+  if (!account || account.isDisabled) return null;
   return session.accountId;
 }
 
@@ -781,6 +786,12 @@ export function resolveSingleUserAccount(opts: {
     : UNAUTHENTICATED_ACCOUNT_ID;
 }
 
+function isMissingRequestScope(error: unknown): boolean {
+  // Next 16's explicit missing request-store error, not an arbitrary auth failure.
+  return error instanceof Error && "__NEXT_ERROR_CODE" in error && error.__NEXT_ERROR_CODE === "E251" &&
+    /^`(?:cookies|headers)` was called outside a request scope\./.test(error.message);
+}
+
 export async function getCurrentAccountId(): Promise<string> {
   if (!isMultiUserEnabled()) {
     // 注意：这里**不能**因为「没设密码」就提前返回 acct_default。那正是被移除的
@@ -794,9 +805,9 @@ export async function getCurrentAccountId(): Promise<string> {
       const { cookies, headers } = await import("next/headers");
       hdrs = await headers();
       sessionCookie = (await cookies()).get(SESSION_COOKIE_NAME)?.value;
-    } catch {
-      // 无请求上下文（in-process worker）：视为本地直通——采集任务不认 cookie。
-      return DEFAULT_ACCOUNT_ID;
+    } catch (error) {
+      // Only an explicit absent request scope is a worker, never a failed request.
+      return isMissingRequestScope(error) ? DEFAULT_ACCOUNT_ID : UNAUTHENTICATED_ACCOUNT_ID;
     }
     if (!isRemoteRequest(hdrs)) return DEFAULT_ACCOUNT_ID; // LAN → 开放
     // 已确认是远程：此后任何读取失败都必须 fail-closed，不能退回开放默认值
@@ -810,19 +821,17 @@ export async function getCurrentAccountId(): Promise<string> {
     }
     return resolveSingleUserAccount({ hasPassword, isRemote: true, sessionAccountId });
   }
+  let raw: string | undefined;
   try {
     const { cookies } = await import("next/headers");
     const store = await cookies();
-    const raw = store.get(SESSION_COOKIE_NAME)?.value;
-    if (!raw) {
-      return UNAUTHENTICATED_ACCOUNT_ID;
-    }
-    return (await resolveSessionAccountId(raw)) ?? UNAUTHENTICATED_ACCOUNT_ID;
-  } catch {
-    // No request scope (the in-process worker) — it resolves credentials per
-    // claimed run.accountId, not via the request cookie.
-    return DEFAULT_ACCOUNT_ID;
+    raw = store.get(SESSION_COOKIE_NAME)?.value;
+  } catch (error) {
+    return isMissingRequestScope(error) ? DEFAULT_ACCOUNT_ID : UNAUTHENTICATED_ACCOUNT_ID;
   }
+  if (!raw) return UNAUTHENTICATED_ACCOUNT_ID;
+  try { return (await resolveSessionAccountId(raw)) ?? UNAUTHENTICATED_ACCOUNT_ID; }
+  catch { return UNAUTHENTICATED_ACCOUNT_ID; }
 }
 
 /**

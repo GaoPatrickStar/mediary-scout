@@ -1,6 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
 import {
-  handleVirtualEmbyRequest,
   isDriveFileNotFoundError,
   isVirtualEmbyEnabled,
   readLocalSubtitleFile,
@@ -29,6 +28,9 @@ import {
   streamProxiedDownload,
   streamProxiedSubtitle,
 } from "../../../lib/virtual-emby-proxy";
+
+import { handleFamilyVirtualEmbyRequest, type FamilyEmbyAccess } from "../../../lib/family-share-emby";
+import { type FamilyStreamGate } from "../../../lib/family-share-streams";
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024;
 const MAX_PROXY_FAILOVER_ATTEMPTS = 6;
@@ -144,6 +146,24 @@ const embyLoginThrottle: VirtualEmbyLoginThrottle = {
   recordSuccess: (headers, username) => recordLoginSuccess(buildThrottleKey(headers, username)),
 };
 
+async function finalizeFamilyResponse(response: Response, access: FamilyEmbyAccess | null, gate?: FamilyStreamGate): Promise<Response> {
+  if (!access) return response;
+  try {
+    await access.check();
+    gate?.assertOpen();
+    const output = gate ? gate.wrap(response) : response;
+    await access.check();
+    gate?.assertOpen();
+    output.headers.set("Cache-Control", "private, no-store");
+    output.headers.delete("ETag");
+    return output;
+  } catch (error) {
+    gate?.close(error);
+    void response.body?.cancel(error).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function dispatch(
   request: NextRequest,
   context: { params: Promise<{ path?: string[] }> },
@@ -189,7 +209,7 @@ async function dispatch(
   const tmdbImageBaseUrl = getVirtualEmbyTmdbImageBaseUrl();
 
   for (let attempt = 0; attempt < MAX_PROXY_FAILOVER_ATTEMPTS; attempt += 1) {
-    const result = await handleVirtualEmbyRequest(
+    const { result, access } = await handleFamilyVirtualEmbyRequest(
       {
         method: request.method,
         pathSegments: path,
@@ -218,218 +238,250 @@ async function dispatch(
       },
     );
 
-    switch (result.kind) {
-      case "json":
-        if (
-          result.status === 404 &&
-          typeof result.body === "object" &&
-          result.body !== null &&
-          "error" in result.body &&
-          typeof (result.body as Record<string, unknown>).error === "string" &&
-          ((result.body as Record<string, unknown>).error as string).startsWith("Unsupported Virtual Emby route:")
-        ) {
-          const safeRoute = `/${path.join("/")}`.replace(/[\r\n\t\x00-\x1f\x7f]/g, "_").slice(0, 160);
-          console.warn(`[virtual-emby] 404 unsupported route: ${request.method.toUpperCase()} ${safeRoute}`);
-        }
-        return NextResponse.json(result.body, {
-          status: result.status,
-          headers: mergeHeaders(corsHeaders, result.headers),
-        });
-      case "text":
-        return new Response(result.body, {
-          status: result.status,
-          headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8", ...(result.headers ?? {}) }),
-        });
-      case "empty":
-        return new Response(null, {
-          status: result.status,
-          headers: mergeHeaders(corsHeaders, result.headers),
-        });
-      case "redirect":
-        if (result.tmdbImage && !isDemoMode()) {
-          const isHead = request.method.toUpperCase() === "HEAD";
-          const imgCache = getLocalTmdbImageCache();
-          if (isHead) {
-            const head = await imgCache.headMeta(result.tmdbImage.size, result.tmdbImage.fileName);
-            if (head.kind === "ok") {
-              return new Response(null, {
-                status: 200,
-                headers: mergeHeaders(corsHeaders, {
-                  "Content-Type": head.contentType,
-                  ...(head.contentLength !== null ? { "Content-Length": String(head.contentLength) } : {}),
-                  "Cache-Control": "public, max-age=31536000, immutable",
-                  "X-Content-Type-Options": "nosniff",
-                  "Content-Security-Policy": "sandbox",
-                  "X-Image-Cache": head.source === "disk" ? "DISK-HIT" : `${head.source.toUpperCase()}-HEAD`,
-                }),
-              });
-            }
-            if (head.kind === "not_found") {
-              return new Response(null, {
-                status: 404,
-                headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store" }),
-              });
-            }
-          } else {
-            const cachedImg = await imgCache.getOrFetch(
-              result.tmdbImage.size,
-              result.tmdbImage.fileName,
-            );
-            if (cachedImg.kind === "ok") {
-              return new Response(new Uint8Array(cachedImg.data), {
-                status: 200,
-                headers: mergeHeaders(corsHeaders, {
-                  "Content-Type": cachedImg.contentType,
-                  "Content-Length": String(cachedImg.data.byteLength),
-                  "Cache-Control": "public, max-age=31536000, immutable",
-                  "X-Content-Type-Options": "nosniff",
-                  "Content-Security-Policy": "sandbox",
-                  "X-Image-Cache":
-                    cachedImg.source === "disk" ? "DISK-HIT" : `${cachedImg.source.toUpperCase()}-MISS`,
-                }),
-              });
-            }
-            if (cachedImg.kind === "not_found") {
-              return new Response(null, {
-                status: 404,
-                headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store" }),
-              });
-            }
+    let activeGate: FamilyStreamGate | undefined;
+    const deliver = async (): Promise<Response | null> => {
+      switch (result.kind) {
+        case "json":
+          if (
+            result.status === 404 &&
+            typeof result.body === "object" &&
+            result.body !== null &&
+            "error" in result.body &&
+            typeof (result.body as Record<string, unknown>).error === "string" &&
+            ((result.body as Record<string, unknown>).error as string).startsWith("Unsupported Virtual Emby route:")
+          ) {
+            const safeRoute = `/${path.join("/")}`.replace(/[\r\n\t\x00-\x1f\x7f]/g, "_").slice(0, 160);
+            console.warn(`[virtual-emby] 404 unsupported route: ${request.method.toUpperCase()} ${safeRoute}`);
           }
-          // Fall back gracefully to 302 redirect if local upstream fetch failed transiently.
-        }
-        return new Response(null, {
-          status: result.status,
-          headers: mergeHeaders(corsHeaders, { Location: result.location, ...(result.headers ?? {}) }),
-        });
-      case "proxy": {
-        if (!allowProxyStreams) {
-          return NextResponse.json(
-            { error: "Proxy-only cloud drives (Quark/UC) are only available on local network" },
-            { status: 403, headers: corsHeaders },
-          );
-        }
-        const userAgent = request.headers.get("user-agent") ?? undefined;
-        try {
-          return await streamProxiedDownload({
-            method: request.method,
-            rangeHeader: request.headers.get("range"),
-            signal: request.signal,
-            link: result.link,
-            storageId: result.storage.id,
-            fileId: result.fileId,
-            cache,
-            corsHeaders,
-            resolveFreshLink: (signal) =>
-              resolveCachedDriveDownloadLink({
-                storage: result.storage,
-                fileId: result.fileId,
-                ...(userAgent ? { userAgent } : {}),
-                cache,
-                signal,
-              }),
+          return NextResponse.json(result.body, {
+            status: result.status,
+            headers: mergeHeaders(corsHeaders, result.headers),
           });
-        } catch (error) {
-          if (isDriveFileNotFoundError(error)) {
-            const nowIso = new Date().toISOString();
-            if (repository.markEpisodeCopyFileMissing) {
-              await repository
-                .markEpisodeCopyFileMissing({
-                  trackedSeasonId: result.trackedSeasonId,
-                  episodeCode: result.episodeCode,
-                  storageId: result.storage.id,
-                  fileId: result.fileId,
-                  verifiedAt: nowIso,
-                })
-                .catch(() => undefined);
+        case "text":
+          return new Response(result.body, {
+            status: result.status,
+            headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8", ...(result.headers ?? {}) }),
+          });
+        case "empty":
+          return new Response(null, {
+            status: result.status,
+            headers: mergeHeaders(corsHeaders, result.headers),
+          });
+        case "redirect":
+          if (result.tmdbImage && !isDemoMode()) {
+            const isHead = request.method.toUpperCase() === "HEAD";
+            const imgCache = getLocalTmdbImageCache();
+            if (isHead) {
+              const head = await imgCache.headMeta(result.tmdbImage.size, result.tmdbImage.fileName);
+              if (head.kind === "ok") {
+                return new Response(null, {
+                  status: 200,
+                  headers: mergeHeaders(corsHeaders, {
+                    "Content-Type": head.contentType,
+                    ...(head.contentLength !== null ? { "Content-Length": String(head.contentLength) } : {}),
+                    "Cache-Control": "public, max-age=31536000, immutable",
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "sandbox",
+                    "X-Image-Cache": head.source === "disk" ? "DISK-HIT" : `${head.source.toUpperCase()}-HEAD`,
+                  }),
+                });
+              }
+              if (head.kind === "not_found") {
+                return new Response(null, {
+                  status: 404,
+                  headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store" }),
+                });
+              }
             } else {
-              await repository
-                .setEpisodeCopyFileStatus?.({
-                  trackedSeasonId: result.trackedSeasonId,
-                  episodeCode: result.episodeCode,
-                  storageId: result.storage.id,
-                  fileStatus: "missing_on_drive",
-                  verifiedAt: nowIso,
-                })
-                .catch(() => undefined);
+              const cachedImg = await imgCache.getOrFetch(
+                result.tmdbImage.size,
+                result.tmdbImage.fileName,
+              );
+              if (cachedImg.kind === "ok") {
+                return new Response(new Uint8Array(cachedImg.data), {
+                  status: 200,
+                  headers: mergeHeaders(corsHeaders, {
+                    "Content-Type": cachedImg.contentType,
+                    "Content-Length": String(cachedImg.data.byteLength),
+                    "Cache-Control": "public, max-age=31536000, immutable",
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "sandbox",
+                    "X-Image-Cache":
+                      cachedImg.source === "disk" ? "DISK-HIT" : `${cachedImg.source.toUpperCase()}-MISS`,
+                  }),
+                });
+              }
+              if (cachedImg.kind === "not_found") {
+                return new Response(null, {
+                  status: 404,
+                  headers: mergeHeaders(corsHeaders, { "Cache-Control": "no-store" }),
+                });
+              }
             }
-            excludeCopyKeys.add(`${result.storage.id}::${result.fileId}`);
-            catalogCache.invalidate(result.storage.accountId);
-            // Retry dispatch excluding this newly-tombstoned copy so sibling drives can serve it.
-            continue;
+            // Fall back gracefully to 302 redirect if local upstream fetch failed transiently.
           }
-          return new Response("Upstream media stream unavailable", {
-            status: 502,
-            headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
+          return new Response(null, {
+            status: result.status,
+            headers: mergeHeaders(corsHeaders, { Location: result.location, ...(result.headers ?? {}) }),
           });
-        }
-      }
-      case "subtitle-proxy": {
-        try {
-          return await streamProxiedSubtitle({
-            method: request.method,
-            signal: request.signal,
-            link: result.link,
-            storageId: result.storage.id,
-            fileId: result.fileId,
-            fileName: result.fileName,
-            isText: result.isText,
-            contentType: result.contentType,
-            cache,
-            corsHeaders,
-            resolveFreshLink: (signal) =>
-              resolveCachedDriveDownloadLink({
-                storage: result.storage,
-                fileId: result.fileId,
-                cache,
-                signal,
-              }),
-          });
-        } catch (error) {
-          if (isDriveFileNotFoundError(error)) {
-            return new Response("External subtitle file no longer exists on drive", {
-              status: 404,
+        case "proxy": {
+          if (!allowProxyStreams) {
+            return NextResponse.json(
+              { error: "Proxy-only cloud drives (Quark/UC) are only available on local network" },
+              { status: 403, headers: corsHeaders },
+            );
+          }
+          const userAgent = request.headers.get("user-agent") ?? undefined;
+          try {
+            if (access?.isMember) activeGate = await access.gate(result.storage.id, request.signal);
+            return await streamProxiedDownload({
+              method: request.method,
+              rangeHeader: request.headers.get("range"),
+              signal: activeGate?.signal ?? request.signal,
+              ...(activeGate ? { outputGate: activeGate } : {}),
+              link: result.link,
+              storageId: result.storage.id,
+              fileId: result.fileId,
+              cache,
+              corsHeaders,
+              resolveFreshLink: async (signal) => {
+                activeGate?.assertOpen();
+                await access?.check();
+                activeGate?.assertOpen();
+                const link = await resolveCachedDriveDownloadLink({
+                  storage: result.storage,
+                  fileId: result.fileId,
+                  ...(userAgent ? { userAgent } : {}),
+                  cache,
+                  signal,
+                });
+                await access?.check();
+                activeGate?.assertOpen();
+                return link;
+              },
+            });
+          } catch (error) {
+            if (isDriveFileNotFoundError(error)) {
+              const nowIso = new Date().toISOString();
+              if (repository.markEpisodeCopyFileMissing) {
+                await repository
+                  .markEpisodeCopyFileMissing({
+                    trackedSeasonId: result.trackedSeasonId,
+                    episodeCode: result.episodeCode,
+                    storageId: result.storage.id,
+                    fileId: result.fileId,
+                    verifiedAt: nowIso,
+                  })
+                  .catch(() => undefined);
+              } else {
+                await repository
+                  .setEpisodeCopyFileStatus?.({
+                    trackedSeasonId: result.trackedSeasonId,
+                    episodeCode: result.episodeCode,
+                    storageId: result.storage.id,
+                    fileStatus: "missing_on_drive",
+                    verifiedAt: nowIso,
+                  })
+                  .catch(() => undefined);
+              }
+              excludeCopyKeys.add(`${result.storage.id}::${result.fileId}`);
+              catalogCache.invalidate(result.storage.accountId);
+              // Retry with a new request snapshot; a closed gate is never reused.
+              activeGate?.close(error);
+              return null;
+            }
+            return new Response("Upstream media stream unavailable", {
+              status: 502,
               headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
             });
           }
-          return new Response("Upstream subtitle stream unavailable", {
-            status: 502,
-            headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
-          });
         }
-      }
-      case "local-subtitle": {
-        try {
-          const data = await readLocalSubtitleFile({
-            storageKey: result.subtitle.storageKey,
-          });
-          if (!data) {
-            return new Response("External subtitle file not found on local storage", {
-              status: 404,
+        case "subtitle-proxy": {
+          try {
+            if (access?.isMember) activeGate = await access.gate(result.storage.id, request.signal);
+            return await streamProxiedSubtitle({
+              method: request.method,
+              signal: activeGate?.signal ?? request.signal,
+              ...(activeGate ? { outputGate: activeGate } : {}),
+              link: result.link,
+              storageId: result.storage.id,
+              fileId: result.fileId,
+              fileName: result.fileName,
+              isText: result.isText,
+              contentType: result.contentType,
+              cache,
+              corsHeaders,
+              resolveFreshLink: async (signal) => {
+                activeGate?.assertOpen();
+                await access?.check();
+                activeGate?.assertOpen();
+                const link = await resolveCachedDriveDownloadLink({
+                  storage: result.storage,
+                  fileId: result.fileId,
+                  cache,
+                  signal,
+                });
+                await access?.check();
+                activeGate?.assertOpen();
+                return link;
+              },
+            });
+          } catch (error) {
+            if (isDriveFileNotFoundError(error)) {
+              return new Response("External subtitle file no longer exists on drive", {
+                status: 404,
+                headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
+              });
+            }
+            return new Response("Upstream subtitle stream unavailable", {
+              status: 502,
               headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
             });
           }
-          const safeName = result.subtitle.fileName.replace(/[\r\n"\\]/g, "_");
-          const headers = mergeHeaders(corsHeaders, {
-            "Content-Type": result.contentType,
-            "Content-Length": String(data.byteLength),
-            "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(safeName)}`,
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "sandbox",
-            "Cache-Control": "private, max-age=300",
-          });
-          const isHead = request.method.toUpperCase() === "HEAD";
-          return new Response(isHead ? null : new Uint8Array(data), {
-            status: 200,
-            headers,
-          });
-        } catch {
-          return new Response("Local subtitle unavailable", {
-            status: 500,
-            headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
-          });
+        }
+        case "local-subtitle": {
+          try {
+            if (access?.isMember) activeGate = await access.gateSelected(request.signal);
+            const data = await readLocalSubtitleFile({
+              storageKey: result.subtitle.storageKey,
+            });
+            if (!data) {
+              return new Response("External subtitle file not found on local storage", {
+                status: 404,
+                headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
+              });
+            }
+            const safeName = result.subtitle.fileName.replace(/[\r\n"\\]/g, "_");
+            const headers = mergeHeaders(corsHeaders, {
+              "Content-Type": result.contentType,
+              "Content-Length": String(data.byteLength),
+              "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+              "X-Content-Type-Options": "nosniff",
+              "Content-Security-Policy": "sandbox",
+              "Cache-Control": "private, max-age=300",
+            });
+            const isHead = request.method.toUpperCase() === "HEAD";
+            return new Response(isHead ? null : new Uint8Array(data), {
+              status: 200,
+              headers,
+            });
+          } catch {
+            return new Response("Local subtitle unavailable", {
+              status: 500,
+              headers: mergeHeaders(corsHeaders, { "Content-Type": "text/plain; charset=utf-8" }),
+            });
+          }
         }
       }
+    };
+    try {
+      const response = await deliver();
+      if (!response) continue;
+      return await finalizeFamilyResponse(response, access, activeGate);
+    } catch (error) {
+      activeGate?.close(error);
+      const status = error && typeof error === "object" && "status" in error && typeof error.status === "number" && [401, 403, 404].includes(error.status) ? error.status : 503;
+      return new Response("Family authorization unavailable", { status, headers: mergeHeaders(corsHeaders, { "Cache-Control": "private, no-store" }) });
     }
   }
 

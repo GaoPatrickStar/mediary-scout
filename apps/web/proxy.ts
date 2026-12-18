@@ -30,6 +30,8 @@ const HANDLER_GUARDED_API_PREFIXES = [
   "/api/agent/",
   "/api/update/busy",
   "/api/update/hold",
+  // Family handlers must emit their own structured 401, never a login-page 307.
+  "/api/family/",
 ];
 
 // Built-in Virtual Emby server paths: native players authenticate via Emby tokens or
