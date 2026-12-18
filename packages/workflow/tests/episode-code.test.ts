@@ -126,8 +126,13 @@ describe("variety split parts confirmed by official episode titles", () => {
     expect(inferSeasonFileEpisodeCode("2026.12.17.第10期花絮特辑.mkv", 4, null, officialS4)).toBe("S04E51");
   });
 
-  it("does not read 上映 as the 上 split part", () => {
+  it("reads a glued title after 期上 but not 上映/下午", () => {
+    expect(inferSeasonFileEpisodeCode("20241026第1期上爆笑预警沈腾携新老显眼包回归.mp4", 2, null, [
+      { episodeNumber: 1, name: "第1期上：出发！去最美的地方搞抽象！" },
+      { episodeNumber: 2, name: "第1期下：出发！去最美的地方搞抽象！" },
+    ])).toBe("S02E01");
     expect(parseVarietyIssueTag("第3期上映会.mp4")).toEqual({ issue: 3, part: null, extra: null });
+    expect(parseVarietyIssueTag("第3期下午茶.mp4")).toEqual({ issue: 3, part: null, extra: null });
     expect(parseVarietyIssueTag("第3期上：神奇的九寨.mkv")).toEqual({ issue: 3, part: "上", extra: null });
     expect(parseVarietyIssueTag("第7期还有加更.mkv")).toEqual({ issue: 7, part: null, extra: "加更" });
   });

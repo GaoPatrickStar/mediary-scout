@@ -90,9 +90,9 @@ export function parseVarietyIssueTag(fileName: string | undefined): VarietyIssue
   const issue = parseFlexibleEpisodeNumber(digits);
   if (!issue) return null;
   const after = stem.slice(match.index + match[0].length);
-  // A split-part marker only counts when it stands alone (`上：…`, `上-4K`), not as the
-  // first character of a word like `上映`.
-  const partMatch = /^[\s._\-—]*(上|中|下)(?=$|[\s._\-—：:（(【[])/.exec(after);
+  // A split-part marker only counts when it is not the first character of a word like
+  // `上映` / `下午`; a glued title (`第1期上爆笑预警`) still reads as 上.
+  const partMatch = /^[\s._\-—]*(上|中|下)(?![映午])/.exec(after);
   const part = (partMatch?.[1] as "上" | "中" | "下" | undefined) ?? null;
   const extra: "加更" | "花絮" | null = /加更/.test(stem)
     ? "加更"
