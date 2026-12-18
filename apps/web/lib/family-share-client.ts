@@ -24,6 +24,7 @@ import type {
   RevokeRequestPayload,
   SetMemberStatusPayload,
   ShareOperationType,
+  OperationOutcome,
 } from "./family-share-types";
 import { isValidIdempotencyKey } from "./family-share-types";
 
@@ -352,8 +353,18 @@ export function getFamilyOperationById(
  * - Explicit 4xx business/validation/conflict or 503 OPERATION_NOT_COMMITTED or
  *   error.operation.outcome === "not_committed" -> "not_committed"
  * - Network loss, timeout, 503 OPERATION_OUTCOME_UNKNOWN, unexpected 5xx,
- *   or operation outcome "unknown"/"pending" -> "unknown" (never guess!)
+ *   or operation outcome "unknown" -> "unknown" (never guess!)
+ *
+ * Annex v1.0 §6 freezes the outcome vocabulary to committed / not_committed / unknown:
+ * there is no separate "pending" UI state. If a legacy payload still carries the string
+ * "pending", it is folded into "unknown" at runtime (never exposed as its own state).
  */
+function normalizeOutcome(raw: string | null | undefined): OperationOutcome | null {
+  if (raw === "committed" || raw === "not_committed" || raw === "unknown") return raw;
+  if (raw === "pending") return "unknown";
+  return null;
+}
+
 export function classifyRevokeResponse(
   result: ApiCallResult<FamilyMutationResult>,
 ): {
@@ -388,8 +399,9 @@ export function classifyRevokeResponse(
 
   const op = result.error?.operation ?? null;
   const code = result.error?.code ?? null;
+  const opOutcome = normalizeOutcome(op?.outcome ?? null);
 
-  if (op?.outcome === "committed") {
+  if (op && opOutcome === "committed") {
     return {
       outcome: "committed",
       operationId: op.operationId,
@@ -400,7 +412,7 @@ export function classifyRevokeResponse(
     };
   }
 
-  if (op?.outcome === "not_committed") {
+  if (op && opOutcome === "not_committed") {
     return {
       outcome: "not_committed",
       operationId: op.operationId,
@@ -411,7 +423,7 @@ export function classifyRevokeResponse(
     };
   }
 
-  if (op?.outcome === "unknown" || op?.outcome === "pending") {
+  if (op && opOutcome === "unknown") {
     return {
       outcome: "unknown",
       operationId: op.operationId,

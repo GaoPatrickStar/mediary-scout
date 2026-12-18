@@ -1,0 +1,15 @@
+{
+  "artifact": "docs/family-accounts-frontend-annex-v1.0.md",
+  "title": "巡影家庭账号实施方案 · 前端交互与状态附章 v1.0（冻结版）",
+  "version": "1.0",
+  "base": "v0.3",
+  "status": "product-frozen",
+  "productSigner": "花心超人",
+  "frozenOn": "2026-12-18",
+  "sha256": "c1727ef99201f7c0a965b64d7f3b087aec746fe4ff00537a24cf713175e48cec",
+  "sourcePath": "/root/scout-family-account-frontend-annex-20261218.md",
+  "includedInWorktree": "2026-12-18T14:47:28Z",
+  "worktree": "/root/scout-family-account-dev-20261218",
+  "branch": "feat/family-accounts-v1",
+  "note": "Exact byte-for-byte copy of the product-frozen annex; file body untouched so the published SHA-256 matches. Not a QA sign-off or candidate release approval."
+}

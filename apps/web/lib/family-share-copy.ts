@@ -2,7 +2,7 @@
  * Frozen copy constants & formatters for Family Sharing UI.
  * Strictly aligned with:
  * - PRD v1.0 (F2 / F3 / F4 / F5)
- * - Frontend Annex v0.3 (§2 / §3 / §4)
+ * - Frontend Annex v1.0 冻结版 (SHA-256 c1727ef99201f7c0a965b64d7f3b087aec746fe4ff00537a24cf713175e48cec; §2 / §3 / §4 / §6)
  * - Frozen API Contract v1.0 (§7 / §9 / §10)
  */
 

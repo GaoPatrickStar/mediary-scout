@@ -10,7 +10,11 @@ const IDEMPOTENCY_KEY_REGEX = /^[A-Za-z0-9_-]{16,128}$/;
 export type GrantState = "active" | "revoked";
 export type SharingState = "none" | "active" | "revoked";
 export type MediaState = "ready" | "empty" | null;
-export type OperationOutcome = "committed" | "not_committed" | "unknown" | "pending";
+/**
+ * Frozen contract outcome vocabulary (Annex v1.0 §6): only committed / not_committed / unknown.
+ * "unknown" means "result unconfirmed"; there is NO separate "pending" state exposed to the UI.
+ */
+export type OperationOutcome = "committed" | "not_committed" | "unknown";
 export type OperationType = "share_grant" | "share_revoke" | "member_create" | "member_status";
 export type ShareOperationType = "share_grant" | "share_revoke";
 export type FamilyMediaType = "movie" | "tv" | "variety" | "anime";

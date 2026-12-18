@@ -322,7 +322,7 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
               return;
             }
 
-            // outcome is "unknown" or "pending": keep unknown, schedule next bounded check if attempts remain
+            // outcome is "unknown": keep unknown, schedule next bounded check if attempts remain
             const nextOpId = op.operationId ?? currentOpId;
             if (attemptIndex + 1 < VERIFY_BACKOFF_MS.length) {
               const delayMs = VERIFY_BACKOFF_MS[attemptIndex + 1]!;
