@@ -1,0 +1,43 @@
+diff --git a/main.go b/main.go
+index 9bd2e8b..e6f553f 100644
+--- a/main.go
++++ b/main.go
+@@ -107,6 +107,38 @@ import (
+ 	_ "pansou/plugin/zhizhen"
+ 	_ "pansou/plugin/zlxapp"
+ 	_ "pansou/plugin/zxzj"
++	_ "pansou/plugin/ahhhhfs"
++	_ "pansou/plugin/aikanzy"
++	_ "pansou/plugin/alupan"
++	_ "pansou/plugin/ash"
++	_ "pansou/plugin/bixin"
++	_ "pansou/plugin/daishudj"
++	_ "pansou/plugin/discourse"
++	_ "pansou/plugin/hdr4k"
++	_ "pansou/plugin/jikepan"
++	_ "pansou/plugin/kkmao"
++	_ "pansou/plugin/leijing"
++	_ "pansou/plugin/miaoso"
++	_ "pansou/plugin/mikuclub"
++	_ "pansou/plugin/mizixing"
++	_ "pansou/plugin/pan666"
++	_ "pansou/plugin/panta"
++	_ "pansou/plugin/panwiki"
++	_ "pansou/plugin/panyq"
++	_ "pansou/plugin/pianku"
++	_ "pansou/plugin/qingying"
++	_ "pansou/plugin/qupansou"
++	_ "pansou/plugin/sdso"
++	_ "pansou/plugin/wuji"
++	_ "pansou/plugin/xdyh"
++	_ "pansou/plugin/xiaoji"
++	_ "pansou/plugin/xinjuc"
++	_ "pansou/plugin/xuexizhinan"
++	_ "pansou/plugin/xys"
++	_ "pansou/plugin/yiove"
++	_ "pansou/plugin/ypfxw"
++	_ "pansou/plugin/erxiao"
++	_ "pansou/plugin/qupanshe"
+ )
+ 
+ // 全局缓存写入管理器
