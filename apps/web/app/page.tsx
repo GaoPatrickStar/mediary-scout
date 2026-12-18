@@ -88,7 +88,7 @@ async function HomeSurface({
 }) {
   const params = (await searchParams) ?? {};
   const query = stringParam(params.q);
-  const activeTab = stringParam(params.tab) === "library" ? "library" : "search";
+  const tabParam = stringParam(params.tab);
   const mediaType = stringParam(params.type) || "all";
   const filter = stringParam(params.filter) || "all";
   const trendingParam = stringParam(params.trending);
@@ -99,6 +99,20 @@ async function HomeSurface({
   // (no storageId) posts to "/" as before.
   const basePath = workspaceBasePath(storageId);
   const driveCount = await getRegisteredDriveCount();
+  // D12: family members only use players and never own drives. When such a viewer
+  // opens the web UI without an explicit tab, land on the shared library instead of
+  // the owner-oriented search/acquisition surface.
+  const multiUser = isMultiUserEnabled();
+  const me = multiUser ? await getCurrentAccountSummary() : null;
+  const memberWithoutDrives = Boolean(multiUser && me && !me.isOwner && driveCount === 0);
+  const activeTab: "search" | "library" =
+    tabParam === "library"
+      ? "library"
+      : tabParam === "search"
+        ? "search"
+        : memberWithoutDrives
+          ? "library"
+          : "search";
 
   // Connect notice: only on the root home page (no storageId), only on search tab
   const connectConditions = await resolveConnectNoticeConditions();
