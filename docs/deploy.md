@@ -457,6 +457,10 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 ./scripts/deploy.sh
 ```
 
+> 如果你把这台机器绑到了自己的 GitHub fork（`origin` = 你的 fork，`upstream` = 官方），
+> 官方发新版时不要用网页的一键更新，按 [upstream-sync.md](upstream-sync.md) 的流程走
+> （`./scripts/sync-upstream.sh` 把官方改动 rebase 到本地提交之上）。
+
 `scripts/deploy.sh` 会 `git pull` → 重建 `web` → `up -d` → **验证跑起来的容器确实是刚拉取的 commit**(读容器内 `BUILD_COMMIT` 和 `HEAD` 比对,不一致直接报错退出)。等价于 `docker compose up -d --build`,但多了那道**自校验**,并且不用 `--no-cache`。
 
 > **为什么要自校验?** 升级最阴的失败是**静默回退**:`git pull` 之后容器仍在跑**旧代码**,而所有常规信号都在骗你——宿主 `git rev-parse HEAD` 显示的是新 commit(和容器里实际跑的代码无关),盯镜像 hash 也没用(`--no-cache` 重建每次 hash 都不同,纯粹是构建不确定性)。#88–#98 就是这样连续五次「部署成功」实则一整天跑旧代码。所以真正的护栏不是缓存技巧,而是**一道检查**:把镜像构建时刻的 commit 盖进 `BUILD_COMMIT`,部署后比对运行容器的 `BUILD_COMMIT` 是否等于 `HEAD`,不等就报错——无论病根是构建缓存、`git pull` 空转、还是容器没被重建,都会当场暴露而非静默溜过。

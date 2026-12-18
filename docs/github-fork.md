@@ -23,13 +23,16 @@ git push                # 推到 origin（自己的 fork）
 
 ## 官方发新版了怎么合并
 
+完整操作手册见 [upstream-sync.md](upstream-sync.md)。速览：
+
 ```sh
 ./scripts/sync-upstream.sh          # fetch upstream → rebase → 类型检查 + 测试
 ./scripts/sync-upstream.sh --deploy # 上面全过之后再执行 ./scripts/deploy.sh
 ```
 
-脚本失败会自动 `git rebase --abort`，不会把半成品留在工作区。
-冲突时手工解决后 `git rebase --continue`。
+脚本失败会自动停下，不会把半成品拿去部署。
+rebase 冲突时脚本退出（退出码 32）并保留冲突现场：手工解决后 `git rebase --continue`，
+想放弃执行 `git rebase --abort`。
 
 建议开启冲突自动复用，同一个冲突以后自动套用上次的解法：
 
