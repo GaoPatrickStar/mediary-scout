@@ -8,6 +8,10 @@ export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "nodejs") {
     return;
   }
+  // Candidate invalid configuration aborts before migration/worker side effects.
+  // The release adapter has no fault hook; selection happens before Next builds.
+  const { initializeFamilyShareNotifications } = await import("./lib/family-share-notify");
+  initializeFamilyShareNotifications();
   // Opt-in outbound proxy: Node's built-in fetch (undici) ignores HTTP_PROXY /
   // HTTPS_PROXY on its own, so a self-hoster behind the GFW who sets them in
   // docker-compose still couldn't reach api.themoviedb.org directly (#68).

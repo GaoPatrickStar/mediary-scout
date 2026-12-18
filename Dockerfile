@@ -25,6 +25,15 @@
 ARG DOCKER_MIRROR
 ARG NODE_IMAGE=node:22-slim
 
+# The disposable source stage alone can see candidate templates. The compiler
+# receives an allowlisted tree rather than the original COPY . tree.
+FROM ${DOCKER_MIRROR:+${DOCKER_MIRROR}/library/}${NODE_IMAGE} AS family_source
+WORKDIR /source
+ARG CANDIDATE_FAULT_INJECTION=0
+RUN case "$CANDIDATE_FAULT_INJECTION" in 0|1) ;; *) printf '%s\n' 'Invalid CANDIDATE_FAULT_INJECTION: expected 0 or 1' >&2; exit 64 ;; esac
+COPY . .
+RUN node scripts/prepare-family-build.mjs /source /prepared "$CANDIDATE_FAULT_INJECTION"
+
 FROM ${DOCKER_MIRROR:+${DOCKER_MIRROR}/library/}${NODE_IMAGE} AS builder
 WORKDIR /app
 # Override for faster installs behind slow/blocked registries, e.g.
@@ -35,6 +44,8 @@ ARG NPM_REGISTRY=https://registry.npmjs.org
 # build arg. Declared here; exported to ENV only just before the build step (below) so
 # changing it doesn't bust the cached npm ci / dependency layers.
 ARG MEDIA_TRACK_ALLOWED_ORIGINS
+# Used for artifact verification only; never exported as runtime ENV.
+ARG CANDIDATE_FAULT_INJECTION=0
 # Install deps first (cached unless the manifests change), then copy source.
 COPY package.json package-lock.json ./
 COPY apps/web/package.json apps/web/
@@ -63,11 +74,22 @@ RUN npm config set registry "$NPM_REGISTRY" && npm ci
 # unset value defaults to "unknown".
 ARG GIT_SHA=unknown
 RUN echo "media-track build commit: ${GIT_SHA}" && echo "${GIT_SHA}" > /app/BUILD_COMMIT
-COPY . .
+COPY --from=family_source /prepared/ ./
 # build:web = build:workflow (tsc) + next build apps/web (output: standalone).
 # allowedOrigins is baked here — change it ⇒ rebuild (docker compose up -d --build).
 ENV MEDIA_TRACK_ALLOWED_ORIGINS=${MEDIA_TRACK_ALLOWED_ORIGINS}
 RUN npm run build:web
+# Verify the exact runner filesystem in the builder. The verifier itself and its
+# fault literals never enter release image layers. Missing candidate paths fail
+# closed, including when backend integration is incomplete.
+RUN mkdir -p /app/runner-root/apps/web/.next /app/runner-root/scripts \
+    && cp -a /app/apps/web/.next/standalone/. /app/runner-root/ \
+    && cp -a /app/apps/web/.next/static /app/runner-root/apps/web/.next/static \
+    && cp -a /app/apps/web/public /app/runner-root/apps/web/public \
+    && cp /app/scripts/reset-password.mjs /app/runner-root/scripts/reset-password.mjs \
+    && cp /app/BUILD_COMMIT /app/runner-root/BUILD_COMMIT \
+    && cp /app/FAMILY_BUILD_MODE /app/runner-root/FAMILY_BUILD_MODE \
+    && node /app/scripts/check-family-artifact.mjs /app/runner-root "$CANDIDATE_FAULT_INJECTION"
 
 # runner 阶段要重新声明:ARG 的作用域在 FROM 处结束。
 # 漏了它 ${DOCKER_MIRROR} 会展开成空串 → 这一层悄悄回落到 Docker Hub,
@@ -80,22 +102,18 @@ ENV NODE_ENV=production
 ENV PORT=3000
 ENV HOSTNAME=0.0.0.0
 # Standalone traces from the monorepo root → server entry at apps/web/server.js.
-COPY --from=builder /app/apps/web/.next/standalone ./
-COPY --from=builder /app/apps/web/.next/static ./apps/web/.next/static
+COPY --from=builder /app/runner-root/ ./
 # `output: standalone` does NOT bundle public/ — copy it explicitly, else every
 # public asset (e.g. /brands/<provider>.svg for the workspace switcher icons) 404s
 # and BrandMark falls back to a bare dot (demo on Vercel serves public/ natively).
-COPY --from=builder /app/apps/web/public ./apps/web/public
 # Admin CLI escape hatch (forgot-password). standalone ships no scripts/ — copy it
 # in so `docker compose exec web node scripts/reset-password.mjs <user>` works. The
 # script is self-contained (raw pg + scrypt), so it needs no workflow dist (which
 # standalone bundles into .next and doesn't expose as a module).
-COPY --from=builder /app/scripts/reset-password.mjs ./scripts/reset-password.mjs
 # Records the git commit this image was built from. `docker compose exec web cat
 # BUILD_COMMIT` tells you exactly which code the running container serves — the host's
 # `git rev-parse HEAD` does NOT (a stale image can outlive a pulled HEAD). scripts/deploy.sh
 # compares the two and fails loudly on mismatch, so a silent rollback can't slip through.
-COPY --from=builder /app/BUILD_COMMIT ./BUILD_COMMIT
 RUN mkdir -p /app/data
 EXPOSE 3000
 CMD ["node", "apps/web/server.js"]

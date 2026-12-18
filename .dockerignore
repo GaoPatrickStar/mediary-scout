@@ -18,3 +18,9 @@ quark-*-before-rename-*.json
 # Database dumps from ./scripts/pg-backup.sh and the updater. Never ship them into an image.
 backups
 .update.lock
+# Secrets and deployment overrides are never source-stage inputs.
+.access-password
+docker-compose.override.yml
+**/*.bak
+**/*.sql.gz
+**/*.tar.gz

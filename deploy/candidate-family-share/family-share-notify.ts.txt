@@ -1,0 +1,25 @@
+import { initializeNormalShareNotifications, sendNormalShareRevokeNotification,
+  type CommittedShareRevoke } from "./family-share-notify-core";
+
+function injectionEnabled(): boolean {
+  const value = process.env.MEDIA_TRACK_CANDIDATE_SKIP_SHARE_REVOKE_NOTIFY;
+  if (value === undefined || value === "0") return false;
+  if (value === "1") return true;
+  throw new Error("Invalid MEDIA_TRACK_CANDIDATE_SKIP_SHARE_REVOKE_NOTIFY; expected 0 or 1");
+}
+export function initializeFamilyShareNotifications(): void {
+  injectionEnabled(); // Invalid candidate config fails startup before migration/worker.
+  initializeNormalShareNotifications();
+}
+export function afterCommittedShareRevoke(event: CommittedShareRevoke, headers: Headers): number {
+  if (event.committed !== true) throw new Error("Share notification requires confirmed commit");
+  const enabled = injectionEnabled();
+  if (event.replayed) return 0;
+  if (enabled && headers.get("X-Scout-Candidate-Fault") === "skip-share-revoke-notify") {
+    console.info(JSON.stringify({ event: "candidate_share_revoke_notify_skipped", requestId: event.requestId,
+      operationId: event.operationId, grantId: event.grantId, grantVersion: event.grantVersion,
+      at: new Date().toISOString() }));
+    return 0;
+  }
+  return sendNormalShareRevokeNotification(event);
+}

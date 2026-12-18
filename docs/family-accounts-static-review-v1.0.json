@@ -1,0 +1,17 @@
+{
+  "scope": "家庭账号 v1.0 契约、迁移脚本及候选通知构建隔离基础，不含尚未实现的完整后端 API",
+  "baselineCommit": "85c412b",
+  "passed": true,
+  "security_concerns": [],
+  "logic_errors": [],
+  "resolvedFindings": [
+    "SQLite family_share_grants.id 与 family_share_operations.id 已显式声明 text NOT NULL PRIMARY KEY，与稳定授权/操作 ID 契约对齐。"
+  ],
+  "suggestions": [
+    "构建参数矩阵、发布与候选产物隔离、通知注入、迁移往返、事务竞争及撤销流关闭时限需另行授权验证；5 秒仅为设计预算，未实测。",
+    "本结果不代表小心超人的正式 QA、功能验收或镜像准出通过。"
+  ],
+  "method": "独立审阅全部新文件及相对基线 diff；整改后仅 read_file 重读 sqlite.up.sql 确认两处 NOT NULL。",
+  "prohibitedActionsNotExecuted": ["功能执行", "构建", "测试", "迁移", "候选实例操作", "生产操作"],
+  "reviewRecord": "独立静态审查 deleg_c3c39ab1，定点复审 deleg_7f304749；审查结果由父代理落盘，非密码学签名。"
+}
