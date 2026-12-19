@@ -1,4 +1,4 @@
-import { NextResponse, type NextRequest } from "next/server";
+import { NextResponse, connection, type NextRequest } from "next/server";
 import {
   HUB_STATE_COOKIE,
   HubSsoError,
@@ -22,6 +22,7 @@ function failure(request: NextRequest, code: string): NextResponse {
 }
 
 export async function GET(request: NextRequest) {
+  await connection();
   if (!isHubSsoEnabled()) {
     return NextResponse.json({ error: { code: "NOT_FOUND", message: "HUB SSO 未开启。" } }, { status: 404 });
   }

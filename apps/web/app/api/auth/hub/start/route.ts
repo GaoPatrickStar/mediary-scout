@@ -1,4 +1,4 @@
-import { NextResponse, type NextRequest } from "next/server";
+import { NextResponse, connection, type NextRequest } from "next/server";
 import {
   HUB_STATE_COOKIE,
   HUB_STATE_MAX_AGE,
@@ -12,6 +12,7 @@ import {
 import { isCookieSecure } from "../../../../../lib/workflow-runtime";
 
 export async function GET(request: NextRequest) {
+  await connection();
   if (!isHubSsoEnabled()) {
     return NextResponse.json({ error: { code: "NOT_FOUND", message: "HUB SSO 未开启。" } }, { status: 404 });
   }
