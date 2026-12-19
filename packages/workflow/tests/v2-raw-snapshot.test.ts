@@ -247,9 +247,9 @@ describe("viewResourceSnapshot renders the Jev uncertainty flag", () => {
     );
     await sandbox.primeRawSnapshot("交锋");
     const doc = sandbox.viewResourceSnapshot().document;
-    expect(doc).toContain("[c0] 交锋 全24集\n");
-    expect(doc).toContain("[c1] 权利交锋 S01E08 ⚠ 相关度存疑(0.52)\n");
-    expect(doc).toContain("[c2] 📅 9月6日\n");
+    expect(doc).toContain("[c0] 交锋 全24集 · 画质未知\n");
+    expect(doc).toContain("[c1] 权利交锋 S01E08 ⚠ 相关度存疑(0.52) · 画质未知\n");
+    expect(doc).toContain("[c2] 📅 9月6日 · 画质未知\n");
     // A flag with no legend is a naked number — the agent must be told it is not an exclusion.
     expect(doc).toContain(JEV_UNCERTAIN_LEGEND);
   });
@@ -288,7 +288,7 @@ describe("viewResourceSnapshot renders the Jev uncertainty flag", () => {
     const sandbox = await createTestSandbox(titles, "交锋", { scores });
     await sandbox.primeRawSnapshot("交锋");
     const doc = sandbox.viewResourceSnapshot().document;
-    expect(doc).toContain("[c0] 交锋 1 ⚠ 相关度存疑(0.50)\n");
+    expect(doc).toContain("[c0] 交锋 1 ⚠ 相关度存疑(0.50) · 画质未知\n");
     expect(doc).toContain(JEV_UNCERTAIN_LEGEND);
   });
 
@@ -296,7 +296,7 @@ describe("viewResourceSnapshot renders the Jev uncertainty flag", () => {
     const sandbox = await createTestSandbox(["交锋 全24集"], "交锋", { scores: { c0: 0.9 } });
     await sandbox.primeRawSnapshot("交锋");
     const doc = sandbox.viewResourceSnapshot().document;
-    expect(doc).toContain("[c0] 交锋 全24集\n");
+    expect(doc).toContain("[c0] 交锋 全24集 · 画质未知\n");
     expect(doc).not.toContain("相关度存疑");
   });
 
@@ -315,7 +315,7 @@ describe("viewResourceSnapshot renders the Jev uncertainty flag", () => {
     const visible = await createTestSandbox(titles, "title", { scores: { c119: 0.52 } });
     await visible.primeRawSnapshot("title");
     const visibleDoc = visible.viewResourceSnapshot().document;
-    expect(visibleDoc).toContain("[c119] Candidate 120 ⚠ 相关度存疑(0.52)\n");
+    expect(visibleDoc).toContain("[c119] Candidate 120 ⚠ 相关度存疑(0.52) · 画质未知\n");
     expect(visibleDoc).toContain(JEV_UNCERTAIN_LEGEND);
   });
 
@@ -411,8 +411,8 @@ describe("prefilter → adapter → sandbox seam (real classes, no hand-stamped 
 
     await sandbox.primeRawSnapshot("交锋");
     const doc = sandbox.viewResourceSnapshot().document;
-    expect(doc).toContain("[s1-1] 交锋 全24集\n");
-    expect(doc).toContain("[s1-2] 权利交锋 S01E08 ⚠ 相关度存疑(0.52)\n");
+    expect(doc).toContain("[s1-1] 交锋 全24集 · 画质未知\n");
+    expect(doc).toContain("[s1-2] 权利交锋 S01E08 ⚠ 相关度存疑(0.52) · 画质未知\n");
     expect(doc).not.toContain("无敌少侠"); // 0.05 → dropped before the agent ever sees it
     expect(doc).toContain(JEV_UNCERTAIN_LEGEND);
 
@@ -433,8 +433,8 @@ describe("prefilter → adapter → sandbox seam (real classes, no hand-stamped 
 
     await sandbox.primeRawSnapshot("交锋");
     const doc = sandbox.viewResourceSnapshot().document;
-    expect(doc).toContain("[s1-1] 交锋 全24集\n");
-    expect(doc).toContain("[s1-2] 权利交锋 S01E08 ⚠ 相关度存疑(0.04)\n");
+    expect(doc).toContain("[s1-1] 交锋 全24集 · 画质未知\n");
+    expect(doc).toContain("[s1-2] 权利交锋 S01E08 ⚠ 相关度存疑(0.04) · 画质未知\n");
     expect(doc).toContain(JEV_UNCERTAIN_LEGEND);
 
     const result = await sandbox.searchResources("交锋");
@@ -487,8 +487,8 @@ describe("candidate post dates reach both agent read paths", () => {
 
     await sandbox.primeRawSnapshot("黄泉的使者");
     const doc = sandbox.viewResourceSnapshot().document;
-    expect(doc).toContain("[s1-1] 黄泉的使者 (2026) · 发布 2026-04-06\n");
-    expect(doc).toContain("[s1-2] 未知日期\n");
+    expect(doc).toContain("[s1-1] 黄泉的使者 (2026) · 画质未知 · 发布 2026-04-06\n");
+    expect(doc).toContain("[s1-2] 未知日期 · 画质未知\n");
     expect(doc).not.toMatch(/未知日期 · 发布/);
 
     const again = await sandbox.searchResources("黄泉的使者");
@@ -520,8 +520,8 @@ describe("candidate post dates reach both agent read paths", () => {
     });
     await sandbox.primeRawSnapshot("show");
     const doc = sandbox.viewResourceSnapshot().document;
-    expect(doc).toContain(`[a] 有记录 · 发布 2026-09-01 · ${note}\n`);
-    expect(doc).toContain("[b] 没有记录 · 发布 2026-09-02\n");
+    expect(doc).toContain(`[a] 有记录 · 画质未知 · 发布 2026-09-01 · ${note}\n`);
+    expect(doc).toContain("[b] 没有记录 · 画质未知 · 发布 2026-09-02\n");
     expect(doc).not.toContain("没有记录 · 发布 2026-09-02 ·");
   });
 
@@ -584,9 +584,9 @@ describe("candidate post dates reach both agent read paths", () => {
 
     await sandbox.primeRawSnapshot("黄泉的使者");
     const doc = sandbox.viewResourceSnapshot().document;
-    expect(doc).toContain(`[s1-1] 黄泉的使者 (2026) · 发布 2026-09-01 · ${note}\n`);
-    expect(doc).toContain(`[s1-2] 🎬 黄泉的使者 (2026) 已更新 · 发布 2026-09-01 · ${note}\n`);
-    expect(doc).toContain("[s1-3] 别的链接 · 发布 2026-09-02\n");
+    expect(doc).toContain(`[s1-1] 黄泉的使者 (2026) · 画质未知 · 发布 2026-09-01 · ${note}\n`);
+    expect(doc).toContain(`[s1-2] 🎬 黄泉的使者 (2026) 已更新 · 画质未知 · 发布 2026-09-01 · ${note}\n`);
+    expect(doc).toContain("[s1-3] 别的链接 · 画质未知 · 发布 2026-09-02\n");
     expect(doc).not.toContain("别的链接 · 发布 2026-09-02 ·");
 
     const again = await sandbox.searchResources("黄泉的使者");
@@ -821,7 +821,7 @@ describe("multi-brand snapshot rendering in viewResourceSnapshot", () => {
     const singleSandbox = new TaskSandbox({ provider: singleBrandProvider, need: ["S01E01"] });
     await singleSandbox.primeRawSnapshot("单盘");
     const singleDoc = singleSandbox.viewResourceSnapshot().document;
-    expect(singleDoc).toContain("[c1] 琅琊榜 S01 4K\n");
+    expect(singleDoc).toContain("[c1] 琅琊榜 S01 4K · 画质 4K（标题，未验证）\n");
     expect(singleDoc).not.toContain("· 115");
 
     const multiBrandProvider = new FakeResourceProviderV2({
@@ -836,9 +836,9 @@ describe("multi-brand snapshot rendering in viewResourceSnapshot", () => {
     const multiSandbox = new TaskSandbox({ provider: multiBrandProvider, need: ["S01E01"] });
     await multiSandbox.primeRawSnapshot("多盘");
     const multiDoc = multiSandbox.viewResourceSnapshot().document;
-    expect(multiDoc).toContain("[c1] 琅琊榜 S01 4K · 115 · 发布 2026-10-01\n");
-    expect(multiDoc).toContain("[c2] 琅琊榜 全54集 · 夸克\n");
-    expect(multiDoc).toContain("[c3] Nirvana.in.Fire.S01 · 磁力\n");
+    expect(multiDoc).toContain("[c1] 琅琊榜 S01 4K · 画质 4K（标题，未验证） · 115 · 发布 2026-10-01\n");
+    expect(multiDoc).toContain("[c2] 琅琊榜 全54集 · 画质未知 · 夸克\n");
+    expect(multiDoc).toContain("[c3] Nirvana.in.Fire.S01 · 画质未知 · 磁力\n");
   });
 
   it("samples round-robin per brand (up to 60 per brand, 180 total) so 600 Quark rows never starve 200 115 rows (C7)", async () => {
@@ -865,11 +865,11 @@ describe("multi-brand snapshot rendering in viewResourceSnapshot", () => {
 
     expect(candidateCount).toBe(800);
     // Both brands get 60 rows represented in the document (120 rows total for 2 brands).
-    expect(document).toContain("[q1] 夸克候选 #1 · 夸克\n");
-    expect(document).toContain("[q60] 夸克候选 #60 · 夸克\n");
+    expect(document).toContain("[q1] 夸克候选 #1 · 画质未知 · 夸克\n");
+    expect(document).toContain("[q60] 夸克候选 #60 · 画质未知 · 夸克\n");
     expect(document).not.toContain("[q61]");
-    expect(document).toContain("[p1] 115候选 #1 · 115\n");
-    expect(document).toContain("[p60] 115候选 #60 · 115\n");
+    expect(document).toContain("[p1] 115候选 #1 · 画质未知 · 115\n");
+    expect(document).toContain("[p60] 115候选 #60 · 画质未知 · 115\n");
     expect(document).not.toContain("[p61]");
   });
 });

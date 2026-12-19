@@ -9,7 +9,8 @@ import type { AgentToolEvent } from "./activity.js";
 import { CandidateRegistry } from "./candidate-registry.js";
 import type { DeadLinkStore } from "./dead-links.js";
 import { linkHistoryByKey } from "./link-history.js";
-import { resourceLinkKey } from "./resource-link.js";
+import { brandOfUrl, resourceLinkKey } from "./resource-link.js";
+import { normalizeCandidateDriveBrand } from "./quality-selection.js";
 import { resourceFingerprintMatches, type LinkHistoryRow } from "../user-requests.js";
 import type { UserRequestPromptInput } from "./user-request-block.js";
 import { RealResourceProviderV2 } from "./real-provider-adapter.js";
@@ -198,6 +199,9 @@ export interface AcquisitionV2Outcome {
 export interface RunAcquisitionV2Result extends AcquisitionAgentResult {
   outcome: AcquisitionV2Outcome;
   auditEvents: AuditEvent[];
+  /** Pre-rename original file names observed during this run (fileId -> basename),
+   *  used to preserve quality clues onto `episode_copies` even after canonical renaming. */
+  originalFileNames?: Record<string, string>;
   /** Drives on which season/movie target directories were materialized during this run. */
   touchedTargetDrives?: ReturnType<MultiDriveStorageV2["touchedTargetDrives"]>;
   /** Present only on a replace_request run. */
@@ -383,6 +387,59 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
           now: memoryNow,
         }
       : undefined;
+  // First-intake quality-first candidate ranking (change note v1.0, R3): the user's
+  // ordered active drives give the drive_order tie-break, and the brands reachable by
+  // this run's storage keep unreachable-brand candidates from blocking a mark (R4).
+  const orderedDriveBrands = [
+    ...new Set((request.drives ?? []).map((d) => normalizeCandidateDriveBrand(d.provider))),
+  ].filter((brand) => brand.length > 0);
+  const singleDriveBrand = request.storageProvider
+    ? normalizeCandidateDriveBrand(request.storageProvider)
+    : undefined;
+  const availableDrives =
+    orderedDriveBrands.length > 0
+      ? orderedDriveBrands
+      : singleDriveBrand
+        ? [singleDriveBrand]
+        : undefined;
+  // CN-01: read-only share preview port (123 / 夸克) — only brands whose executor
+  // implements previewShare can be previewed; others record "unavailable" evidence.
+  const previewExecutorsByBrand = new Map<string, StorageExecutor>();
+  if (request.drives && request.drives.length > 0) {
+    for (const drive of request.drives) {
+      previewExecutorsByBrand.set(normalizeCandidateDriveBrand(drive.provider), drive.storage);
+    }
+  } else if (request.storageProvider) {
+    previewExecutorsByBrand.set(normalizeCandidateDriveBrand(request.storageProvider), request.executor);
+  }
+  const canPreviewShares = [...previewExecutorsByBrand.values()].some(
+    (executor) => typeof executor.previewShare === "function",
+  );
+  const sharePreview = canPreviewShares
+    ? {
+        preview: async (input: { candidateId: string; url: string; password?: string; maxRequests: number }) => {
+          const brand = brandOfUrl(input.url);
+          const executor = brand ? previewExecutorsByBrand.get(normalizeCandidateDriveBrand(brand)) : undefined;
+          if (!executor?.previewShare) {
+            return { status: "unavailable" as const, files: [], reason: "brand_has_no_preview", requests: 0 };
+          }
+          return executor.previewShare({
+            url: input.url,
+            ...(input.password === undefined ? {} : { password: input.password }),
+            maxRequests: input.maxRequests,
+          });
+        },
+      }
+    : undefined;
+  const shareLinkOf = (candidateId: string): { url: string; password?: string } | null => {
+    const payload = registry.get(candidateId)?.providerPayload;
+    const url = String(payload?.["url"] ?? "");
+    if (!url) return null;
+    const rawPassword = payload?.["password"];
+    return rawPassword === undefined || rawPassword === null
+      ? { url }
+      : { url, password: String(rawPassword) };
+  };
   const sandbox = new TaskSandbox({
     provider,
     storage,
@@ -403,6 +460,11 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     // The agent's search keywords must reference the title — reject genre/year-only
     // fallbacks ("2026 电影") at the tool boundary so they never burn a search.
     titleTerms: [request.target.title, ...request.target.aliases],
+    // Landed episodes / movies are renamed to the media library's canonical display form.
+    canonicalTitle: request.target.title,
+    ...(typeof request.target.year === "number" && request.target.year > 1800
+      ? { canonicalYear: request.target.year }
+      : {}),
     ...(request.searchBudget === undefined ? {} : { searchBudget: request.searchBudget }),
     ...(request.presearchRetryDelayMs === undefined
       ? {}
@@ -412,6 +474,9 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(memoryBinding ? { memory: memoryBinding } : {}),
     ...(protectExisting ? { protectExistingFiles: true } : {}),
     ...(request.stagingRecovery ? { stagingListDepth: JANITOR_LIST_DEPTH } : {}),
+    ...(orderedDriveBrands.length > 0 ? { drivePriority: orderedDriveBrands } : {}),
+    ...(availableDrives === undefined ? {} : { availableDrives }),
+    ...(sharePreview ? { sharePreview, shareLinkOf } : {}),
     ...(rejectedSource
       ? {
           isRejected: async (candidate: { id: string; title: string }) => {
@@ -840,10 +905,12 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
         ? `已完成:obtained=${result.coverage.obtained.join(",") || "-"}(finish 终结即停)`
         : result.text),
   });
+  const originalFileNames = sandbox.observedOriginalFileNames();
   return {
     ...result,
     outcome: { resourceSnapshots, decisions, transferAttempts },
     auditEvents: sandbox.auditTrail(),
+    ...(Object.keys(originalFileNames).length > 0 ? { originalFileNames } : {}),
     ...(storage instanceof MultiDriveStorageV2
       ? { touchedTargetDrives: storage.touchedTargetDrives() }
       : {}),

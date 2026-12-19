@@ -36,6 +36,16 @@ import {
 import { tmdbKindForMediaType } from "./tmdb-enrichment.js";
 import { buildQualityEvidence, serializeQualityEvidence } from "./media-quality.js";
 import {
+  backfillAuditEventsForCopies,
+  provenancePrimaryStorageId,
+} from "./acquisition-v2/drive-return.js";
+import {
+  driveReturnRecycleEnabled,
+  findSeasonDirectoryOnDrive,
+  rangeProbePlayable,
+  runSeasonDriveReturnWiring,
+} from "./acquisition-v2/drive-return-wiring.js";
+import {
   createLocalSubtitleLandingPort,
   type LocalSubtitleLandingPort,
 } from "./local-subtitles.js";
@@ -797,6 +807,8 @@ async function persistSingleSeason(input: {
   repository: WorkflowRepository;
   accountId?: string;
   connectedStorageId?: string | null;
+  /** Ordered active drives (drive_order) — the primary drive for provenance is drives[0]. */
+  drives?: AcquisitionDriveContext[];
   /** See recordTouchedSeasonCopies. */
   priorObtained?: ReadonlySet<string>;
 }): Promise<void> {
@@ -841,6 +853,65 @@ async function persistSingleSeason(input: {
     input.bridged.touchedTargetDrives,
     copies,
   );
+  // CN-02: record backfill provenance for episodes this run landed on a NON-primary drive
+  // — an explicit `drive_backfill` audit event is the ONLY proof a later patrol may use to
+  // return those episodes to the primary drive.
+  // CN-02 P2-A: the primary drive for provenance is the FIRST drive in drive_order
+  // (`drives` is already ordered). The drive that claimed this run's row (connectedStorageId
+  // / touchedTargetDrives[0]) may be a secondary one (patrol rows are claimed by the drive
+  // holding the most episodes), so it is only the fallback.
+  const provenancePrimary = provenancePrimaryStorageId({
+    ...(input.drives === undefined ? {} : { drives: input.drives }),
+    ...(input.connectedStorageId === undefined ? {} : { connectedStorageId: input.connectedStorageId }),
+    ...(input.bridged.touchedTargetDrives?.[0]?.storageId === undefined
+      ? {}
+      : { touchedFirstStorageId: input.bridged.touchedTargetDrives[0].storageId }),
+  });
+  const backfillEvents = backfillAuditEventsForCopies({
+    accountId,
+    seasonId: seasonResult.season.id,
+    primaryStorageId: provenancePrimary,
+    runId: input.workflowRun.id,
+    copies,
+  });
+  // CN-02: primary-drive return wiring. With the recycle switch OFF (default) this is
+  // READ-ONLY (plan + redacted audit event, no transfer, no recycle). Turning it on is a
+  // separate explicit user authorization.
+  // Protected episodes (manual pins / kept replacements) must never be touched; an
+  // unreadable list means "unknown" → the wiring skips the whole season (fail-closed).
+  const protection = await protectExistingOption({
+    repository: input.repository,
+    ...(input.accountId ? { accountId: input.accountId } : {}),
+    ...(input.connectedStorageId === undefined ? {} : { connectedStorageId: input.connectedStorageId }),
+    title: input.title,
+  });
+  const protectedEpisodes = protection.protectExisting?.episodes;
+  const returnResult = await runSeasonDriveReturnWiring({
+    accountId,
+    season: seasonResult.season,
+    runId: input.workflowRun.id,
+    now: () => input.workflowRun.finishedAt ?? input.workflowRun.startedAt,
+    primaryStorageId: provenancePrimary,
+    ...(input.drives === undefined ? {} : { drives: input.drives }),
+    repository: input.repository,
+    resourceSnapshots: input.bridged.resourceSnapshots,
+    // Runtime grayscale switch (env MEDIARY_SCOUT_DRIVE_RETURN_RECYCLE=1); OFF by default.
+    recycleEnabled: driveReturnRecycleEnabled(),
+    probePlayable: ({ url }) => rangeProbePlayable({ url }),
+    resolveSeasonDirectoryId: async (storageId) => {
+      const drive = input.drives?.find((d) => d.storageId === storageId);
+      if (!drive) return null;
+      return findSeasonDirectoryOnDrive({
+        executor: drive.storage,
+        drive,
+        tmdbId: input.title.tmdbId,
+        seasonNumber: seasonResult.season.seasonNumber,
+      });
+    },
+    ...(protectedEpisodes === undefined ? {} : { protectedEpisodes }),
+    replaceInProgress: input.bridged.replacement !== undefined,
+  }).catch(() => null);
+  const returnEvents = returnResult?.auditEvents ?? [];
   await input.repository.saveWorkflowRunSnapshot({
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
@@ -853,7 +924,7 @@ async function persistSingleSeason(input: {
       trackedSeasonId: seasonResult.season.id,
       startedAt: input.workflowRun.startedAt,
       finishedAt: input.workflowRun.finishedAt,
-      auditEvents: input.bridged.auditEvents,
+      auditEvents: [...input.bridged.auditEvents, ...backfillEvents, ...returnEvents],
     },
     episodes: primaryEpisodes,
     resourceSnapshots: input.bridged.resourceSnapshots,
@@ -908,6 +979,7 @@ export async function runType2InitializationV2AndPersist(
     repository: input.repository,
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId != null ? { connectedStorageId: input.connectedStorageId } : {}),
+    ...(input.drives === undefined ? {} : { drives: input.drives }),
   });
   return bridged;
 }
@@ -975,6 +1047,7 @@ export async function runType3MonitoringV2AndPersist(
     repository: input.repository,
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId != null ? { connectedStorageId: input.connectedStorageId } : {}),
+    ...(input.drives === undefined ? {} : { drives: input.drives }),
     priorObtained: localObtained,
   });
   return bridged;

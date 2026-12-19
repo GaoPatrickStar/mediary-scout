@@ -40,6 +40,7 @@ import {
   type TmdbTitleEnrichment,
 } from "./domain.js";
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { compareReliableQuality, formatQualityBadge, reliableQualityTier } from "./media-quality.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
 import {
@@ -225,11 +226,14 @@ export function embyUserIdForAccount(accountId: string): string {
 export const EMBY_LIBRARY_IDS = {
   movies: "lib_movies",
   tv: "lib_tv",
+  variety: "lib_variety",
   anime: "lib_anime",
 } as const;
 
+type EmbyLibrary = keyof typeof EMBY_LIBRARY_IDS;
+
 export type EmbyItemRef =
-  | { kind: "library"; library: "movies" | "tv" | "anime" }
+  | { kind: "library"; library: EmbyLibrary }
   | { kind: "movie"; tmdbId: number }
   | { kind: "series"; mediaType: "tv" | "anime"; tmdbId: number }
   | { kind: "season"; mediaType: "tv" | "anime"; tmdbId: number; seasonNumber: number }
@@ -257,6 +261,7 @@ export function parseEmbyItemId(id: string): EmbyItemRef | null {
   const trimmed = id.trim();
   if (trimmed === EMBY_LIBRARY_IDS.movies) return { kind: "library", library: "movies" };
   if (trimmed === EMBY_LIBRARY_IDS.tv) return { kind: "library", library: "tv" };
+  if (trimmed === EMBY_LIBRARY_IDS.variety) return { kind: "library", library: "variety" };
   if (trimmed === EMBY_LIBRARY_IDS.anime) return { kind: "library", library: "anime" };
 
   const mov = /^mov_(\d+)$/.exec(trimmed);
@@ -826,6 +831,72 @@ async function resolveMetadataForCopies(
   return out;
 }
 
+/**
+ * Unified Virtual Emby playable-copy comparator shared by catalog loading, PlaybackInfo,
+ * and stream resolution so the default version shown in item details always matches the
+ * version chosen on playback start.
+ *
+ * Order:
+ *  1. Active drives before frozen drives.
+ *  2. Evidence-backed quality tier (verified / filename-derived) ONLY when comparing
+ *     copies whose quality is reliably known; if the top drive-order copy has unknown
+ *     quality, never guess superiority — fall back to `drive_order` (123 first).
+ *  3. User-configured `drive_order` (or direct-302 priority when no custom order exists).
+ *  4. Larger file size, then newer `recordedAt`.
+ */
+function sortPlayableCopies(
+  copies: readonly PlayableCopy[],
+  driveRank: ReadonlyMap<string, number>,
+  hasCustomOrder: boolean,
+): PlayableCopy[] {
+  if (copies.length <= 1) return [...copies];
+
+  const compareBase = (a: PlayableCopy, b: PlayableCopy): number => {
+    if (hasCustomOrder) {
+      const rankA = driveRank.get(a.storage.id) ?? 9999;
+      const rankB = driveRank.get(b.storage.id) ?? 9999;
+      if (rankA !== rankB) return rankA - rankB;
+    } else {
+      const redirA = REDIRECT_PRIORITY_PROVIDERS.has(a.storage.provider) ? 0 : 1;
+      const redirB = REDIRECT_PRIORITY_PROVIDERS.has(b.storage.provider) ? 0 : 1;
+      if (redirA !== redirB) return redirA - redirB;
+      const rankA = driveRank.get(a.storage.id) ?? 9999;
+      const rankB = driveRank.get(b.storage.id) ?? 9999;
+      if (rankA !== rankB) return rankA - rankB;
+    }
+    const sizeA = a.sizeBytes ?? 0;
+    const sizeB = b.sizeBytes ?? 0;
+    if (sizeA !== sizeB) return sizeB - sizeA;
+    return b.recordedAt.localeCompare(a.recordedAt);
+  };
+
+  const sortStatusBucket = (bucket: PlayableCopy[]): PlayableCopy[] => {
+    if (bucket.length <= 1) return bucket;
+    const baseSorted = [...bucket].sort(compareBase);
+    // Only promote by evidence-backed quality across the leading prefix of copies that ALL
+    // have reliable quality metadata — if the preferred drive's quality is unknown, never
+    // let a lower-priority drive jump ahead on unproven assumptions.
+    let reliablePrefixLen = 0;
+    while (
+      reliablePrefixLen < baseSorted.length &&
+      reliableQualityTier(baseSorted[reliablePrefixLen]!.quality) !== null
+    ) {
+      reliablePrefixLen += 1;
+    }
+    if (reliablePrefixLen <= 1) return baseSorted;
+    const prefix = baseSorted.slice(0, reliablePrefixLen).sort((a, b) => {
+      const qDiff = compareReliableQuality(a.quality, b.quality);
+      if (qDiff !== 0) return qDiff;
+      return compareBase(a, b);
+    });
+    return [...prefix, ...baseSorted.slice(reliablePrefixLen)];
+  };
+
+  const active = copies.filter((c) => c.storage.status === "active");
+  const frozen = copies.filter((c) => c.storage.status !== "active");
+  return [...sortStatusBucket(active), ...sortStatusBucket(frozen)];
+}
+
 // ── Catalog Builder ──────────────────────────────────────────────────────────
 
 async function loadAccountCatalog(
@@ -883,33 +954,9 @@ async function loadAccountCatalog(
     progressMap.set(`${p.mediaType}::${p.tmdbId}::${p.seasonNumber}::${p.episodeNumber}`, p);
   }
 
-  const sortCopies = (copies: PlayableCopy[]): PlayableCopy[] => {
-    const hasCustomOrder = driveOrder.length > 0;
-    return [...copies].sort((a, b) => {
-      // 1. Active drives before frozen drives
-      const activeA = a.storage.status === "active" ? 0 : 1;
-      const activeB = b.storage.status === "active" ? 0 : 1;
-      if (activeA !== activeB) return activeA - activeB;
-      // 2. If user configured drive_order, honor it; otherwise prefer direct-302 drives over proxy drives
-      if (hasCustomOrder) {
-        const rankA = driveRank.get(a.storage.id) ?? 9999;
-        const rankB = driveRank.get(b.storage.id) ?? 9999;
-        if (rankA !== rankB) return rankA - rankB;
-      } else {
-        const redirA = REDIRECT_PRIORITY_PROVIDERS.has(a.storage.provider) ? 0 : 1;
-        const redirB = REDIRECT_PRIORITY_PROVIDERS.has(b.storage.provider) ? 0 : 1;
-        if (redirA !== redirB) return redirA - redirB;
-        const rankA = driveRank.get(a.storage.id) ?? 9999;
-        const rankB = driveRank.get(b.storage.id) ?? 9999;
-        if (rankA !== rankB) return rankA - rankB;
-      }
-      // 3. Larger file size first (higher bitrate/quality)
-      const sizeA = a.sizeBytes ?? 0;
-      const sizeB = b.sizeBytes ?? 0;
-      if (sizeA !== sizeB) return sizeB - sizeA;
-      return b.recordedAt.localeCompare(a.recordedAt);
-    });
-  };
+  const hasCustomOrder = driveOrder.length > 0;
+  const sortCopies = (copies: PlayableCopy[]): PlayableCopy[] =>
+    sortPlayableCopies(copies, driveRank, hasCustomOrder);
 
   const resolvePlayableCopies = (
     seasonStates: TrackedSeasonState[],
@@ -1486,27 +1533,7 @@ async function loadPlayableCopiesForItem(
     }
   }
   const hasCustomOrder = driveOrder.length > 0;
-  return out.sort((a, b) => {
-    const activeA = a.storage.status === "active" ? 0 : 1;
-    const activeB = b.storage.status === "active" ? 0 : 1;
-    if (activeA !== activeB) return activeA - activeB;
-    if (hasCustomOrder) {
-      const rankA = driveRank.get(a.storage.id) ?? 9999;
-      const rankB = driveRank.get(b.storage.id) ?? 9999;
-      if (rankA !== rankB) return rankA - rankB;
-    } else {
-      const redirA = REDIRECT_PRIORITY_PROVIDERS.has(a.storage.provider) ? 0 : 1;
-      const redirB = REDIRECT_PRIORITY_PROVIDERS.has(b.storage.provider) ? 0 : 1;
-      if (redirA !== redirB) return redirA - redirB;
-      const rankA = driveRank.get(a.storage.id) ?? 9999;
-      const rankB = driveRank.get(b.storage.id) ?? 9999;
-      if (rankA !== rankB) return rankA - rankB;
-    }
-    const sizeA = a.sizeBytes ?? 0;
-    const sizeB = b.sizeBytes ?? 0;
-    if (sizeA !== sizeB) return sizeB - sizeA;
-    return b.recordedAt.localeCompare(a.recordedAt);
-  });
+  return sortPlayableCopies(out, driveRank, hasCustomOrder);
 }
 
 // ── Emby DTO Builders ────────────────────────────────────────────────────────
@@ -1538,7 +1565,8 @@ function buildMediaSourceDto(
 ): Record<string, unknown> {
   const msId = encodeEmbyMediaSourceId(copy.storage.id, copy.fileId);
   const labelParts = [`[${shortBrandLabel(copy.storage)}]`];
-  if (copy.quality) labelParts.push(copy.quality);
+  const qualityBadge = formatQualityBadge(copy.quality);
+  if (qualityBadge) labelParts.push(qualityBadge);
   if (copy.sizeBytes !== null && copy.sizeBytes > 0) labelParts.push(formatByteSize(copy.sizeBytes));
   const deliveryHint = REDIRECT_PRIORITY_PROVIDERS.has(copy.storage.provider) ? "直链" : "代理";
   labelParts.push(deliveryHint);
@@ -1676,7 +1704,7 @@ function verifySignedTmdbImageTag(
 function issueLibraryCoverTag(
   serverId: string,
   imageSecret: string,
-  library: "movies" | "tv" | "anime",
+  library: EmbyLibrary,
   coverImagePath: string,
 ): string | undefined {
   // Preserves exact original MAC input `libcover:${serverId}:${library}:${normalized}` for seamless rolling deploys.
@@ -1686,7 +1714,7 @@ function issueLibraryCoverTag(
 function verifyLibraryCoverTag(
   serverId: string,
   imageSecret: string,
-  library: "movies" | "tv" | "anime",
+  library: EmbyLibrary,
   tag: string,
 ): string | null {
   return verifySignedTmdbImageTag(imageSecret, `libcover:${serverId}:${library}`, tag);
@@ -1795,7 +1823,7 @@ function imageTagsFor(posterPath: string | null | undefined, backdropPath: strin
 }
 
 function buildLibraryDto(
-  library: "movies" | "tv" | "anime",
+  library: EmbyLibrary,
   dtoCtx: Pick<DtoContext, "serverId" | "imageSecret">,
   childCount: number,
   coverImagePath?: string | null,
@@ -1804,8 +1832,10 @@ function buildLibraryDto(
     library === "movies"
       ? { id: EMBY_LIBRARY_IDS.movies, name: "电影", collectionType: "movies" }
       : library === "tv"
-        ? { id: EMBY_LIBRARY_IDS.tv, name: "剧集", collectionType: "tvshows" }
-        : { id: EMBY_LIBRARY_IDS.anime, name: "动漫", collectionType: "tvshows" };
+        ? { id: EMBY_LIBRARY_IDS.tv, name: "电视剧", collectionType: "tvshows" }
+        : library === "variety"
+          ? { id: EMBY_LIBRARY_IDS.variety, name: "综艺", collectionType: "tvshows" }
+          : { id: EMBY_LIBRARY_IDS.anime, name: "动漫", collectionType: "tvshows" };
   const coverTag = coverImagePath
     ? issueLibraryCoverTag(dtoCtx.serverId, dtoCtx.imageSecret, library, coverImagePath)
     : undefined;
@@ -1902,7 +1932,7 @@ function buildSeriesDto(
     SortName: series.title.title,
     ServerId: dtoCtx.serverId,
     Id: series.id,
-    ParentId: series.mediaType === "anime" ? EMBY_LIBRARY_IDS.anime : EMBY_LIBRARY_IDS.tv,
+    ParentId: EMBY_LIBRARY_IDS[libraryForSeries(series)],
     Type: "Series",
     IsFolder: true,
     ProductionYear: series.title.year || undefined,
@@ -3603,23 +3633,26 @@ function pickLibraryCoverPath(
   return null;
 }
 
+const VARIETY_GENRES = new Set(["真人秀", "脱口秀", "综艺", "reality", "talk", "reality tv", "talk show"]);
+
+function libraryForSeries(series: CatalogSeries): Exclude<EmbyLibrary, "movies"> {
+  if (series.mediaType === "anime") return "anime";
+  return series.enrichment?.genres.some((genre) => VARIETY_GENRES.has(genre.trim().toLowerCase()))
+    ? "variety"
+    : "tv";
+}
+
+function seriesForLibrary(catalog: AccountCatalog, library: Exclude<EmbyLibrary, "movies">): CatalogSeries[] {
+  if (library === "anime") return catalog.animeSeries;
+  return catalog.tvSeries.filter((series) => libraryForSeries(series) === library);
+}
+
 function buildLibraryViews(catalog: AccountCatalog, dtoCtx: DtoContext): Record<string, unknown>[] {
-  const views: Record<string, unknown>[] = [];
-  if (catalog.movies.length > 0) {
-    views.push(buildLibraryDto("movies", dtoCtx, catalog.movies.length, pickLibraryCoverPath(catalog.movies)));
-  }
-  if (catalog.tvSeries.length > 0) {
-    views.push(buildLibraryDto("tv", dtoCtx, catalog.tvSeries.length, pickLibraryCoverPath(catalog.tvSeries)));
-  }
-  if (catalog.animeSeries.length > 0) {
-    views.push(buildLibraryDto("anime", dtoCtx, catalog.animeSeries.length, pickLibraryCoverPath(catalog.animeSeries)));
-  }
-  // Never return an empty Views list (some Emby clients error if Views is empty).
-  if (views.length === 0) {
-    views.push(buildLibraryDto("movies", dtoCtx, 0));
-    views.push(buildLibraryDto("tv", dtoCtx, 0));
-  }
-  return views;
+  // Stable folders also let clients discover categories before the first title is acquired.
+  return (["movies", "tv", "variety", "anime"] as const).map((library) => {
+    const items = library === "movies" ? catalog.movies : seriesForLibrary(catalog, library);
+    return buildLibraryDto(library, dtoCtx, items.length, pickLibraryCoverPath(items));
+  });
 }
 
 function findSingleItemDto(
@@ -3627,14 +3660,10 @@ function findSingleItemDto(
   itemId: string,
   dtoCtx: DtoContext,
 ): Record<string, unknown> | null {
-  if (itemId === EMBY_LIBRARY_IDS.movies) {
-    return buildLibraryDto("movies", dtoCtx, catalog.movies.length, pickLibraryCoverPath(catalog.movies));
-  }
-  if (itemId === EMBY_LIBRARY_IDS.tv) {
-    return buildLibraryDto("tv", dtoCtx, catalog.tvSeries.length, pickLibraryCoverPath(catalog.tvSeries));
-  }
-  if (itemId === EMBY_LIBRARY_IDS.anime) {
-    return buildLibraryDto("anime", dtoCtx, catalog.animeSeries.length, pickLibraryCoverPath(catalog.animeSeries));
+  const ref = parseEmbyItemId(itemId);
+  if (ref?.kind === "library") {
+    const items = ref.library === "movies" ? catalog.movies : seriesForLibrary(catalog, ref.library);
+    return buildLibraryDto(ref.library, dtoCtx, items.length, pickLibraryCoverPath(items));
   }
 
   const movie = catalog.movieById.get(itemId);
@@ -3675,10 +3704,8 @@ function collectCatalogFilters(
     if (parent?.kind === "library") {
       if (parent.library === "movies") {
         for (const m of catalog.movies) absorb(m.title.year, m.enrichment);
-      } else if (parent.library === "tv") {
-        for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment);
-      } else if (parent.library === "anime") {
-        for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment);
+      } else {
+        for (const s of seriesForLibrary(catalog, parent.library)) absorb(s.title.year, s.enrichment);
       }
     } else if (parent?.kind === "movie") {
       const m = catalog.movieById.get(parentId);
@@ -3740,7 +3767,7 @@ function queryItems(
       if (parent.library === "movies") {
         dtos = catalog.movies.map((m) => buildMovieDto(m, dtoCtx));
       } else {
-        const list = parent.library === "anime" ? catalog.animeSeries : catalog.tvSeries;
+        const list = seriesForLibrary(catalog, parent.library);
         if (opts.recursive) {
           for (const s of list) {
             dtos.push(buildSeriesDto(s, dtoCtx));
@@ -3773,6 +3800,15 @@ function queryItems(
         dtos = sea.episodes.map((ep) => buildEpisodeDto(ep, dtoCtx));
       }
     }
+  } else if (
+    opts.includeItemTypes?.has("collectionfolder") ||
+    (!opts.recursive && !opts.includeItemTypes?.size && !opts.searchTerm &&
+      !opts.filters?.size && !opts.genres?.size && !opts.genreIds?.size &&
+      !opts.studios?.size && !opts.studioIds?.size && !opts.personIds?.size && !opts.years?.size)
+  ) {
+    // Filmly discovers libraries with /Users/{uid}/Items without ParentId/Recursive,
+    // then uses their IDs for Items/Latest and folder browsing.
+    dtos = buildLibraryViews(catalog, dtoCtx);
   } else if (opts.recursive || (opts.includeItemTypes && opts.includeItemTypes.size > 0)) {
     for (const m of catalog.movies) dtos.push(buildMovieDto(m, dtoCtx));
     for (const s of [...catalog.tvSeries, ...catalog.animeSeries]) {
@@ -3783,7 +3819,7 @@ function queryItems(
       }
     }
   } else {
-    // Non-recursive root query returns top-level movies + series
+    // Search and metadata-filtered root queries still return titles.
     for (const m of catalog.movies) dtos.push(buildMovieDto(m, dtoCtx));
     for (const s of [...catalog.tvSeries, ...catalog.animeSeries]) dtos.push(buildSeriesDto(s, dtoCtx));
   }

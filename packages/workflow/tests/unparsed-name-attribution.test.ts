@@ -21,6 +21,7 @@ describe("inferSeasonFileEpisodeCode — attribution-only reading of a file name
     // Already handled before.
     ["28.mkv", "S01E28"],
     ["EP03.mkv", "S01E03"],
+    ["Show.S01E001.mkv", "S01E01"],
     ["伟大的长征.S01E34.第34集.2160p.WEB-DL.H265.DDP 5.1 2Audios.mkv", "S01E34"],
     ["Show.2160p.H265.DDP5.1-07.mkv", "S01E07"],
     // Nothing, or more than one number left: no guess.
@@ -39,6 +40,7 @@ describe("inferSeasonFileEpisodeCode — attribution-only reading of a file name
     ["第3集.mkv", null, "S02E03"],
     ["第3集.mkv", "S01E03", "S02E03"],
     ["Show.S02E07.mkv", "S02E07", "S02E07"],
+    ["Show.S02E007.mkv", "S02E007", "S02E07"],
     // …a name that says another season is misfiled: no attribution.
     ["Show.S01E03.mkv", "S01E03", null],
     // No name to show the executor's code was season-less: nothing.

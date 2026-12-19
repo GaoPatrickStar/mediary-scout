@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_ACCOUNT_ID,
+  DRIVE_ORDER_SETTING_KEY,
   DriveFileNotFoundError,
   EMBY_LIBRARY_IDS,
   InMemoryWorkflowRepository,
   VirtualEmbyCatalogCache,
   buildEmbyItemId,
+  buildQualityEvidence,
   createEpisodeStates,
   createVirtualEmbyPlaybackToken,
   encodeEmbyMediaSourceId,
@@ -14,6 +16,7 @@ import {
   hashPassword,
   loadVirtualEmbyPlayableCounts,
   regenerateVirtualEmbyToken,
+  serializeQualityEvidence,
   setVirtualEmbyEnabled,
   type MediaTitle,
   type TrackedSeason,
@@ -338,7 +341,9 @@ describe("Virtual Emby Server", () => {
     expect(statusOf(views)).toBe(200);
     if (views.kind === "json") {
       const items = (views.body as { Items: Array<{ Id: string }> }).Items;
-      expect(items.map((i) => i.Id)).toEqual([EMBY_LIBRARY_IDS.movies, EMBY_LIBRARY_IDS.tv]);
+      expect(items.map((i) => i.Id)).toEqual([
+        EMBY_LIBRARY_IDS.movies, EMBY_LIBRARY_IDS.tv, EMBY_LIBRARY_IDS.variety, EMBY_LIBRARY_IDS.anime,
+      ]);
     }
 
     // Latest MUST return a bare array (Infuse / 网易爆米花 contract)
@@ -384,6 +389,120 @@ describe("Virtual Emby Server", () => {
     if (poster.kind === "redirect") {
       expect(poster.location).toBe("https://image.tmdb.org/t/p/w500/fc-poster.jpg");
     }
+  });
+
+  it("returns library folders for Filmly root discovery and preserves title searches and recursive sync", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    const ctx = { repository: repo, resolveDownloadLink: vi.fn() };
+    const expectedIds = [EMBY_LIBRARY_IDS.movies, EMBY_LIBRARY_IDS.tv, EMBY_LIBRARY_IDS.variety, EMBY_LIBRARY_IDS.anime];
+    const expectedNames = ["电影", "电视剧", "综艺", "动漫"];
+
+    for (const path of ["/Users/u1/Items", "/Items", "/Users/u1/Views", "/Library/MediaFolders"]) {
+      const result = await handleVirtualEmbyRequest(makeReq("GET", path, {
+        token: ownerToken,
+        query: { ExcludeItemTypes: "Audio,Book,MusicVideo,Game,MusicAlbum,Photo", Limit: "50" },
+      }), ctx);
+      expect(result.kind).toBe("json");
+      if (result.kind !== "json") continue;
+      const body = result.body as { Items: Array<{ Id: string; Name: string; Type: string; ChildCount: number }>; TotalRecordCount: number };
+      expect(body.TotalRecordCount).toBe(4);
+      // Items sorts by name; Views keeps the configured category order.
+      expect(body.Items.map((item) => item.Id).sort()).toEqual([...expectedIds].sort());
+      expect(body.Items.map((item) => item.Name).sort()).toEqual([...expectedNames].sort());
+      expect(body.Items.every((item) => item.Type === "CollectionFolder")).toBe(true);
+      expect(body.Items.find((item) => item.Id === EMBY_LIBRARY_IDS.variety)?.ChildCount).toBe(0);
+    }
+
+    const recursive = await handleVirtualEmbyRequest(makeReq("GET", "/Items", {
+      token: ownerToken, query: { Recursive: "true", IncludeItemTypes: "Movie,Series" },
+    }), ctx);
+    if (recursive.kind === "json") {
+      expect((recursive.body as { Items: Array<{ Id: string }> }).Items.map((item) => item.Id).sort())
+        .toEqual(["mov_550", "tv_1399"]);
+    } else expect.fail("Expected recursive title list");
+
+    const search = await handleVirtualEmbyRequest(makeReq("GET", "/Items", {
+      token: ownerToken, query: { SearchTerm: "搏击" },
+    }), ctx);
+    if (search.kind === "json") {
+      expect((search.body as { Items: Array<{ Id: string }> }).Items.map((item) => item.Id)).toEqual(["mov_550"]);
+    } else expect.fail("Expected title search results");
+
+    const folders = await handleVirtualEmbyRequest(makeReq("GET", "/Items", {
+      token: ownerToken, query: { IncludeItemTypes: "CollectionFolder", Recursive: "true", StartIndex: "1", Limit: "2" },
+    }), ctx);
+    if (folders.kind === "json") {
+      expect((folders.body as { Items: unknown[]; TotalRecordCount: number }).Items).toHaveLength(2);
+      expect((folders.body as { TotalRecordCount: number }).TotalRecordCount).toBe(4);
+    } else expect.fail("Expected paged library folders");
+    expect(ctx.resolveDownloadLink).not.toHaveBeenCalled();
+  });
+
+  it("separates variety from TV using cached genres and keeps anime, episodes, filters and Latest in their libraries", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+    await repo.upsertTmdbEnrichment({
+      tmdbKind: "tv", tmdbId: 1399, seasonNumber: 0,
+      titleData: { genres: ["真人秀"], studios: [], people: [] },
+      fetchedAt: "2026-12-18T00:00:00.000Z",
+    });
+    for (const type of ["tv", "anime"] as const) {
+      const tmdbId = type === "tv" ? 42 : 43;
+      const title: MediaTitle = { id: "title_" + type, tmdbId, type, title: type, originalTitle: type, year: 2026, aliases: [] };
+      const season: TrackedSeason = {
+        id: "season_" + type, mediaTitleId: title.id, seasonNumber: 1, status: "active",
+        qualityPreference: "1080P", storageDirectoryId: "dir_" + type,
+        totalEpisodes: 1, latestAiredEpisode: 1, latestAiredSource: "manual",
+      };
+      await repo.saveWorkflowRunSnapshot({
+        accountId: DEFAULT_ACCOUNT_ID, connectedStorageId: "cs_115", title, season,
+        workflowRun: {
+          id: "run_" + type, kind: "type2_init", status: "succeeded", trackedSeasonId: season.id,
+          startedAt: "2026-12-18T00:00:00.000Z", finishedAt: "2026-12-18T00:01:00.000Z", auditEvents: [],
+        },
+        episodes: createEpisodeStates({ trackedSeasonId: season.id, seasonNumber: 1, totalEpisodes: 1, latestAiredEpisode: 1 })
+          .map((episode) => ({ ...episode, obtained: true, verifiedFileIds: ["file_" + type] })),
+        resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+      });
+      if (type === "anime") await repo.upsertTmdbEnrichment({
+        tmdbKind: "tv", tmdbId, seasonNumber: 0,
+        titleData: { genres: ["Animation", "Reality"], studios: [], people: [] },
+        fetchedAt: "2026-12-18T00:00:00.000Z",
+      });
+    }
+    const ctx = { repository: repo, resolveDownloadLink: vi.fn() };
+    for (const [libraryId, seriesId] of [
+      [EMBY_LIBRARY_IDS.tv, "tv_42"], [EMBY_LIBRARY_IDS.variety, "tv_1399"], [EMBY_LIBRARY_IDS.anime, "an_43"],
+    ] as const) {
+      const result = await handleVirtualEmbyRequest(makeReq("GET", "/Items", {
+        token: ownerToken, query: { ParentId: libraryId },
+      }), ctx);
+      if (result.kind !== "json") { expect.fail("Expected library contents"); continue; }
+      const items = (result.body as { Items: Array<{ Id: string; ParentId: string }> }).Items;
+      expect(items.map((item) => item.Id)).toEqual([seriesId]);
+      expect(items[0]?.ParentId).toBe(libraryId);
+    }
+    const latest = await handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Items/Latest", {
+      token: ownerToken, query: { ParentId: EMBY_LIBRARY_IDS.variety, IncludeItemTypes: "Movie,Series" },
+    }), ctx);
+    if (latest.kind === "json") expect((latest.body as Array<{ Id: string }>).map((item) => item.Id)).toEqual(["tv_1399"]);
+    else expect.fail("Expected variety Latest");
+    const episodes = await handleVirtualEmbyRequest(makeReq("GET", "/Items", {
+      token: ownerToken, query: { ParentId: EMBY_LIBRARY_IDS.variety, Recursive: "true", IncludeItemTypes: "Episode" },
+    }), ctx);
+    if (episodes.kind === "json") expect((episodes.body as { Items: unknown[] }).Items).toHaveLength(2);
+    else expect.fail("Expected variety episode sync");
+    const filters = await handleVirtualEmbyRequest(makeReq("GET", "/Items/Filters", {
+      token: ownerToken, query: { ParentId: EMBY_LIBRARY_IDS.variety },
+    }), ctx);
+    if (filters.kind === "json") expect((filters.body as { Genres: string[] }).Genres).toEqual(["真人秀"]);
+    else expect.fail("Expected variety filters");
+    const detail = await handleVirtualEmbyRequest(makeReq("GET", "/Items/" + EMBY_LIBRARY_IDS.variety, { token: ownerToken }), ctx);
+    if (detail.kind === "json") expect(detail.body).toMatchObject({ Id: EMBY_LIBRARY_IDS.variety, Name: "综艺", ChildCount: 1 });
+    else expect.fail("Expected variety folder details");
+    expect(buildEmbyItemId({ kind: "library", library: "variety" })).toBe(EMBY_LIBRARY_IDS.variety);
+    expect(ctx.resolveDownloadLink).not.toHaveBeenCalled();
   });
 
   it("streams via 302 for 115, proxies for Quark, and lazily marks missing_on_drive + fails over on 404", async () => {
@@ -1464,5 +1583,221 @@ describe("Virtual Emby Server", () => {
     if (poster.kind === "redirect") {
       expect(poster.tmdbImage).toEqual({ size: "w500", fileName: "fc-poster.jpg" });
     }
+  });
+
+  it("unifies quality-first, drive_order-tiebreak sorting across detail, PlaybackInfo, and stream", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    const { ownerToken } = await seedCatalog(repo);
+
+    // Replace connected storages with 123 (rank 0, direct 302) and Quark (rank 1, proxy)
+    await repo.upsertConnectedStorage({
+      id: "cs_123",
+      accountId: DEFAULT_ACCOUNT_ID,
+      provider: "pan123",
+      providerUid: "u123",
+      label: "123网盘",
+      payload: { token: "t123" },
+      rootCid: "r123",
+      moviesCid: "m123",
+      tvCid: "t123",
+      animeCid: "a123",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    await repo.setAccountSetting(
+      DEFAULT_ACCOUNT_ID,
+      DRIVE_ORDER_SETTING_KEY,
+      JSON.stringify(["cs_123", "cs_quark"]),
+    );
+
+    const seedMoviePair = async (
+      tmdbId: number,
+      title: string,
+      q123: string | null,
+      qQuark: string | null,
+    ) => {
+      const seasonId = `ts_qtest_${tmdbId}`;
+      await repo.saveWorkflowRunSnapshot({
+        accountId: DEFAULT_ACCOUNT_ID,
+        connectedStorageId: "cs_123",
+        title: {
+          id: `mt_${tmdbId}`,
+          tmdbId,
+          type: "movie",
+          title,
+          originalTitle: title,
+          year: 2025,
+          aliases: [],
+          releaseDate: "2025-01-01",
+        },
+        season: {
+          id: seasonId,
+          mediaTitleId: `mt_${tmdbId}`,
+          seasonNumber: 1,
+          status: "completed",
+          qualityPreference: "4K",
+          storageDirectoryId: `dir_${tmdbId}`,
+          totalEpisodes: 1,
+          latestAiredEpisode: 1,
+          latestAiredSource: "manual",
+        },
+        workflowRun: {
+          id: `run_${tmdbId}`,
+          kind: "movie_init",
+          status: "succeeded",
+          trackedSeasonId: seasonId,
+          startedAt: "2026-12-01T00:00:00.000Z",
+          finishedAt: "2026-12-01T00:01:00.000Z",
+          auditEvents: [],
+        },
+        episodes: [
+          {
+            trackedSeasonId: seasonId,
+            episodeCode: "S01E01",
+            airDate: "2025-01-01",
+            title,
+            airStatus: "aired",
+            obtained: true,
+            metadataStatus: "confirmed",
+            verifiedFileIds: [`f123_${tmdbId}`],
+          },
+        ],
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+      await repo.upsertEpisodeCopies([
+        {
+          trackedSeasonId: seasonId,
+          episodeCode: "S01E01",
+          storageId: "cs_123",
+          fileIds: [`f123_${tmdbId}`],
+          sizeBytes: 3_000_000_000,
+          quality: q123,
+          runId: `run_${tmdbId}`,
+          recordedAt: "2026-12-01T00:00:00.000Z",
+        },
+        {
+          trackedSeasonId: seasonId,
+          episodeCode: "S01E01",
+          storageId: "cs_quark",
+          fileIds: [`fqk_${tmdbId}`],
+          sizeBytes: 6_000_000_000,
+          quality: qQuark,
+          runId: `run_${tmdbId}`,
+          recordedAt: "2026-12-01T00:00:00.000Z",
+        },
+      ]);
+    };
+
+    const q1080 = serializeQualityEvidence(
+      buildQualityEvidence({ originalName: "Film.2025.1080p.WEB-DL.mkv" }),
+    );
+    const q4kCropped = serializeQualityEvidence(
+      buildQualityEvidence({ width: 3840, height: 1632, originalName: "Film.2025.2160p.WEB-DL.HDR10.mkv" }),
+    );
+    const q4kEqual = serializeQualityEvidence(
+      buildQualityEvidence({ originalName: "Film.2025.2160p.WEB-DL.mkv" }),
+    );
+
+    // Case 1: 123 is 1080p, Quark is verified 4K -> Quark wins default in detail, PlaybackInfo, AND stream!
+    await seedMoviePair(701, "Quark Better 4K", q1080, q4kCropped);
+    // Case 2: Both 4K -> 123 wins tiebreak!
+    await seedMoviePair(702, "Equal 4K", q4kEqual, q4kCropped);
+    // Case 3: 123 has unknown quality (null), Quark has 4K -> 123 stays default (never guesses)!
+    await seedMoviePair(703, "Unknown 123", null, q4kCropped);
+
+    const resolveLink = vi.fn(async (input: { storage: { id: string; provider: string }; fileId: string }) => ({
+      url: `https://cdn.example/${input.storage.id}/${input.fileId}`,
+      headers: {},
+      supportsRedirect: input.storage.provider !== "quark",
+      expiresAtMs: Date.now() + 60_000,
+    }));
+    const ctx: VirtualEmbyContext = { repository: repo, resolveDownloadLink: resolveLink };
+
+    const checkDefaultSource = async (itemId: string, expectedStorageId: string, expectedFileId: string) => {
+      const detail = await handleVirtualEmbyRequest(
+        makeReq("GET", `/Items/${itemId}`, { token: ownerToken }),
+        ctx,
+      );
+      expect(statusOf(detail)).toBe(200);
+      const detailSources = (detail.kind === "json"
+        ? (detail.body as { MediaSources: Array<{ Id: string; Name: string }> }).MediaSources
+        : []);
+      expect(detailSources[0]?.Id).toBe(encodeEmbyMediaSourceId(expectedStorageId, expectedFileId));
+      // Badge must be clean human text, never raw `qmeta:` JSON
+      for (const s of detailSources) {
+        expect(s.Name).not.toContain("qmeta:");
+      }
+
+      const pb = await handleVirtualEmbyRequest(
+        makeReq("POST", `/Items/${itemId}/PlaybackInfo`, { token: ownerToken }),
+        ctx,
+      );
+      const pbSources = (pb.kind === "json"
+        ? (pb.body as { MediaSources: Array<{ Id: string; Name: string }> }).MediaSources
+        : []);
+      expect(pbSources[0]?.Id).toBe(encodeEmbyMediaSourceId(expectedStorageId, expectedFileId));
+
+      const stream = await handleVirtualEmbyRequest(
+        makeReq("GET", `/Videos/${itemId}/stream`, { token: ownerToken }),
+        ctx,
+      );
+      if (expectedStorageId === "cs_quark") {
+        expect(stream.kind).toBe("proxy");
+        if (stream.kind === "proxy") expect(stream.link.url).toContain(`/cs_quark/${expectedFileId}`);
+      } else {
+        expect(stream.kind).toBe("redirect");
+        if (stream.kind === "redirect") expect(stream.location).toContain(`/cs_123/${expectedFileId}`);
+      }
+      return detailSources;
+    };
+
+    const sources701 = await checkDefaultSource("mov_701", "cs_quark", "fqk_701");
+    expect(sources701[0]?.Name).toContain("4K HDR10 WEB-DL");
+    expect(sources701[1]?.Name).toContain("1080p WEB-DL");
+
+    await checkDefaultSource("mov_702", "cs_123", "f123_702");
+    await checkDefaultSource("mov_703", "cs_123", "f123_703");
+
+    // Case 4: Manual MediaSourceId selection honors user's explicit choice (123 on mov_701)
+    const manual123 = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Videos/mov_701/stream", {
+        token: ownerToken,
+        query: { MediaSourceId: encodeEmbyMediaSourceId("cs_123", "f123_701") },
+      }),
+      ctx,
+    );
+    expect(manual123.kind).toBe("redirect");
+    if (manual123.kind === "redirect") expect(manual123.location).toContain("/cs_123/f123_701");
+
+    // Case 5a: Remote access (allowProxyStreams: false) automatically falls back from Quark 4K to 123 1080p
+    const remoteFallback = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Videos/mov_701/stream", { token: ownerToken }),
+      { ...ctx, allowProxyStreams: false },
+    );
+    expect(remoteFallback.kind).toBe("redirect");
+    if (remoteFallback.kind === "redirect") expect(remoteFallback.location).toContain("/cs_123/f123_701");
+
+    // Case 5b: Higher-quality Quark copy missing on drive automatically fails over to 123 copy
+    const failoverStream = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Videos/mov_701/stream", { token: ownerToken }),
+      {
+        repository: repo,
+        resolveDownloadLink: async (input) => {
+          if (input.storage.id === "cs_quark") {
+            throw new DriveFileNotFoundError("quark", input.fileId, "deleted");
+          }
+          return {
+            url: `https://cdn.example/${input.storage.id}/${input.fileId}`,
+            headers: {},
+            supportsRedirect: true,
+            expiresAtMs: Date.now() + 60_000,
+          };
+        },
+      },
+    );
+    expect(failoverStream.kind).toBe("redirect");
+    if (failoverStream.kind === "redirect") expect(failoverStream.location).toContain("/cs_123/f123_701");
   });
 });

@@ -135,8 +135,8 @@ describe("runAcquisitionV2 link history", () => {
 
     expect(listCalls).toBe(1);
     expect(searchesBeforeList).toBe(0);
-    expect(seen()).toContain("[s1-1] 黄泉的使者 (2026) · 发布 2026-09-01 · 近 30 天转过 1 次（最近 09-26），文件每次都被丢掉");
-    expect(seen()).toContain("[s1-2] 🎬 黄泉的使者 (2026) 已更新 · 发布 2026-09-01 · 近 30 天转过 1 次（最近 09-26），文件每次都被丢掉");
+    expect(seen()).toContain("[s1-1] 黄泉的使者 (2026) · 画质未知 · 发布 2026-09-01 · 近 30 天转过 1 次（最近 09-26），文件每次都被丢掉");
+    expect(seen()).toContain("[s1-2] 🎬 黄泉的使者 (2026) 已更新 · 画质未知 · 发布 2026-09-01 · 近 30 天转过 1 次（最近 09-26），文件每次都被丢掉");
     expect(seen()).not.toContain("空的 · 近 30 天");
   });
 

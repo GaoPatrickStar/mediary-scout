@@ -580,6 +580,12 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   listEpisodeCopies?(trackedSeasonId: string): Promise<EpisodeCopy[]>;
   /** Batch-list episode copies for multiple tracked seasons (used by Virtual Emby). */
   listEpisodeCopiesForSeasons?(trackedSeasonIds: readonly string[]): Promise<EpisodeCopy[]>;
+  /** CN-02: persisted audit events of a season's workflow runs (backfill provenance).
+   *  Optional — absent means no provenance can be proven and the primary-drive return is
+   *  skipped (fail-closed). No schema change: reads workflow_runs payloads. */
+  listSeasonRunAuditEvents?(trackedSeasonId: string): Promise<
+    Array<{ id: string; auditEvents: Array<{ type: string; message: string; data?: Record<string, unknown> }> }>
+  >;
   /** Cross-drive union of obtained episodes + drive ownership for a season (C9). */
   obtainedEpisodesForSeason?(
     trackedSeasonId: string,
@@ -1140,6 +1146,17 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
           a.storageId.localeCompare(b.storageId),
       )
       .map((c) => ({ ...c, fileIds: [...c.fileIds] }));
+  }
+
+  async listSeasonRunAuditEvents(trackedSeasonId: string): Promise<
+    Array<{ id: string; auditEvents: Array<{ type: string; message: string; data?: Record<string, unknown> }> }>
+  > {
+    return [...this.workflowRuns.values()]
+      .filter((snapshot) => snapshot.workflowRun.trackedSeasonId === trackedSeasonId)
+      .map((snapshot) => ({
+        id: snapshot.workflowRun.id,
+        auditEvents: [...(snapshot.workflowRun.auditEvents ?? [])],
+      }));
   }
 
   async listEpisodeCopiesForSeasons(trackedSeasonIds: readonly string[]): Promise<EpisodeCopy[]> {

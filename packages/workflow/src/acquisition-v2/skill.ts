@@ -287,7 +287,7 @@ The move tool is a BATCH plan, not a per-season call. Use it EXACTLY like this:
 4. Only once the seasons verify correct: dedup (keep-larger) → markObtained(codes) → discardStaging. If moveToSeason fails, those files did NOT move — do not markObtained their episodes this run. discardStaging is refused while files whose move failed are still in staging.
 
 ## Messy real packs (lived)
-A single "全X集" pack often has INCONSISTENT, watermarked filenames and MIXED quality — e.g. a real 隐秘的角落 全12集 pack held 第1集–第6集 in proper 蓝光1080P (400MB–1GB) but 尝鲜版07–尝鲜版12End in low-quality preview (~150MB), all sprinkled with a 【site.com】 watermark. You map each to its episode by READING the name ("第3集"=E03, "尝鲜版09"=E09, an "End"/"完" marker = the finale) — no regex, no parser. Keep the ORIGINAL names (never rename). If covering the missing episodes only takes proper-quality files, take those; if the only file for a missing episode is a preview/尝鲜版, take it (coverage now, quality upgrades on a later patrol). When two files cover the same episode, dedup keep-larger.
+A single "全X集" pack often has INCONSISTENT, watermarked filenames and MIXED quality — e.g. a real 隐秘的角落 全12集 pack held 第1集–第6集 in proper 蓝光1080P (400MB–1GB) but 尝鲜版07–尝鲜版12End in low-quality preview (~150MB), all sprinkled with a 【site.com】 watermark. You map each to its episode by READING the name ("第3集"=E03, "尝鲜版09"=E09, an "End"/"完" marker = the finale) — no regex, no parser. Do NOT rename files yourself — files keep their original names in staging, and the system automatically normalizes landed season files to the library's canonical name 「标题 SxxEyy.ext」 (plus matching subtitles) during moveToSeason. If covering the missing episodes only takes proper-quality files, take those; if the only file for a missing episode is a preview/尝鲜版, take it (coverage now, quality upgrades later). When two files cover the same episode, dedup keep-larger.
 
 ## On patrol / 补缺 — INSPECT THE LANDING POINT FIRST (§6b#8)
 The missing-episode list is computed from the DB, and the DB can LAG the disk: a prior run may have already placed an episode on 115, or a crash left files mid-flight, yet the DB still says "missing". So whenever you are补缺 (a daily-patrol / type3 run, or any task that hands you "missing" episodes), your FIRST action — BEFORE any searchResources — is inspectTargetDir for each needed season. Any "missing" episode whose video is ALREADY in its season directory: markObtained it straight from that evidence and remove it from your need; do NOT search or transfer for it. Only the episodes genuinely absent from the landing point go on to search/transfer. (Searching PanSou for files you already have on 115 is wasted budget — exactly the over-search to avoid.)
@@ -417,8 +417,8 @@ export function getStorageSkill(provider: string): string {
  * Build the multi-drive allocation section (`## 你手上有这几块盘`) when >1 active
  * drive is available. Enforces the 7 hard rules:
  *  1. Over-quota / full drives (`remainingBytes <= 0`) are strictly forbidden.
- *  2. Single-drive completion is the default — never split if one drive can cover all missing episodes.
- *  3. Split across drives ONLY when splitting increases total obtained episode count.
+ *  2. Single-drive completion is the default unless the user requests a preferred drive + gap-filling fallback.
+ *  3. Without that explicit request, split only when splitting increases total obtained episode count.
  *  4. Share links are brand-locked (Quark share -> Quark drive, 115 share -> 115 drive).
  *  5. Never split just to balance free space.
  *  6. Never store duplicate copies of the same episode across multiple drives.
@@ -444,13 +444,15 @@ ${lines.join("\n")}
 候选列表里每条资源都带有品牌/通道标签（如 \`· 115\`、\`· 夸克\`、\`· 123\`、\`· 磁力\`）。你必须严格遵守以下 7 条铁律：
 
 1. **剩余空间 <= 0（已超配额/已满）的网盘严禁落盘**：余量数据的唯一作用就是排除装不下的盘。上面标注「禁止写入」的超额网盘（以及剩余空间小于候选已知体积的网盘），不论候选画质多好、不论是不是唯一有源的盘，**一律不得转存**（沙箱在入口也会直接硬拦截 \`SANDBOX_DRIVE_OUT_OF_SPACE\`）。
-2. **默认一块盘收齐（单盘优先，绝不无故拆盘）**：先看有没有**任何单块可用盘**能覆盖全部缺集。如果有，就只用那一块盘收齐，其余网盘一律不碰！选哪块盘：先排除剩余空间 <= 0 的盘，在能收齐的单盘里按资源画质与中字完整性挑最好的（画质相同时优先【本剧历史在追主盘】或排在前面的盘）。
-3. **拆盘的唯一标准：拆完能拿到的总集数 > 单盘能拿到的集数**：只有当没有任何单块可用盘能覆盖全部缺集时（例如 E01–E13 只有 115 有源、E14–E24 只有 123 有源，单盘只能拿 13 集、两盘合起来能拿 24 集），才允许把缺集拆分到多块盘；而且能用两块盘搞定就绝不摊到三块。
+**遵循 \`<selection_preference>\` 的画质与主盘优先规则**：若用户配置了「证据明确的更高画质优先、同档或无法确认差异时按偏好主盘优先、其余盘补缺」，则按该规则在所有可用盘间比较：有明确更高画质证据的可用盘可优先；同档或画质差异无法确认时优先偏好主盘（同档优先原生分享，磁力离线只在有限预算内尝试、未就绪不阻塞可用分享）；已有文件保持原盘，普通补缺只补所有盘合并后仍缺的集，严禁以迁移为目的下载后跨盘上传。
+
+2. **默认一块盘收齐（同档单盘优先，绝不无故拆盘）**：在同画质档位下，先看有没有**任何单块可用盘**能覆盖全部缺集。如果有，就只用那一块盘收齐，其余网盘一律不碰！选哪块盘：先排除剩余空间 <= 0 的盘，在能收齐的单盘里按**经证据确认的资源画质与中字完整性**挑最好的（画质等价或无法确认差异时，优先用户偏好主盘 / 【本剧历史在追主盘】或排在前面的盘）。整包优先只用于降低同档获取成本，不用来无视明显更高画质的现成可用源。
+3. **拆盘标准：拆完能拿到的总集数 > 单盘能拿到的集数，或为明确更高画质/偏好盘分配所需**：当没有任何单块可用盘能覆盖全部缺集时（例如 E01–E13 只有 115 有源、E14–E24 只有 123 有源，单盘只能拿 13 集、两盘合起来能拿 24 集），或用户明确要求「画质优先 + 同档优先主盘 + 其余盘补缺」时，才允许跨盘组合；能用两块盘搞定就绝不摊到三块。
 4. **分享链品牌锁定，不能跨品牌转存**：夸克分享链只能转进夸克盘，115 分享链只能转进 115 盘，123/天翼/UC/光鸭同理；磁力链可转进支持磁力的可用盘（115 / 光鸭 / 123）。同品牌如果绑了多块盘，系统会自动路由到空间足够的盘（你也可在 \`transferCandidate\` 传 \`storageId\` 指定）。
 5. **严禁为了「均衡剩余空间」而拆盘**：余量只用来排除装不下的盘，绝不用来分摊集数。只要一块盘还装得下，就不要因为别的盘更空而把剧集拆散。
-6. **同一集绝不在两块盘各存一份**：那是重复浪费，不是分配。每一集只落一块盘。
+6. **普通获取中同一集绝不在两块盘各存一份**：那是重复浪费，不是分配（除明确的换源/受控升级验证期保留旧版外）。每一集普通补缺只落一块盘。
 7. **在更剧与超额盘诚实上报**：
-   - 在更剧如果标注了【本剧历史在追主盘】且该盘空间足够、有源，优先继续落在该主盘，不要另开新盘；只有主盘确实没有某集或已满、而其他可用盘有源时，才用其他盘补齐缺集。
+   - 在更剧如果标注了【本剧历史在追主盘】且该盘空间足够、有同档可用源，默认优先继续落在该主盘；若其他可用盘存在证据明确的更高画质源，或主盘缺集/已满，可按 \`<selection_preference>\` 选用对应盘，已有集留在原盘不搬迁。
    - 如果某集的候选**只存在于已超配额/空间不足的网盘**上，结果是拿不到该集——此时必须留缺或 \`reportNoCoverage\`，并在原因里**如实写明是「对应网盘空间已满/超额（如夸克已超配额）」**，绝不能谎报成「暂未找到可用资源」！`;
 }
 

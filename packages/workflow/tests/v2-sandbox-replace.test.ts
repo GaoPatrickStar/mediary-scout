@@ -1625,7 +1625,8 @@ describe("TaskSandbox — replace: the transfer-time rejection check behind the 
   it("transferUntilLanded refuses a same-title copy under another link (the agent passed an alias)", async () => {
     const { sandbox, seen } = await aliasSetup();
     const snap = (await sandbox.searchResources("film")).snapshot!;
-    expect(snap.candidates.map((c) => c.id)).toEqual(["s1-1", "s1-2"]);
+    // 首次入库画质优先排序（变更说明 v1.0 R3）：证据确认 2160p REMUX 的 s1-2 排在 1080p 的 s1-1 之前。
+    expect(snap.candidates.map((c) => c.id)).toEqual(["s1-2", "s1-1"]);
     const result = await sandbox.transferUntilLanded({ candidateIds: ["s1-1", "s1-2"] });
     expect(seen).toContainEqual({ id: "s1-1", title: "Film 2023 1080p WEB 4.0G" });
     expect(result.attempts[0]).toEqual({ candidateId: "s1-1", status: "failed", providerMessage: "user rejected" });

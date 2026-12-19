@@ -87,6 +87,7 @@ export interface RunMovieAcquisitionV2Request {
 export type MovieAcquisitionV2Result = MovieWorkflowResult & {
   replacement?: RunAcquisitionV2Result["replacement"];
   touchedTargetDrives?: RunAcquisitionV2Result["touchedTargetDrives"];
+  originalFileNames?: Record<string, string>;
 };
 
 export async function runMovieAcquisitionV2(
@@ -196,6 +197,7 @@ export async function runMovieAcquisitionV2(
   return {
     ...result,
     ...(v2.replacement ? { replacement: v2.replacement } : {}),
+    ...(v2.originalFileNames ? { originalFileNames: v2.originalFileNames } : {}),
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
   };
 }

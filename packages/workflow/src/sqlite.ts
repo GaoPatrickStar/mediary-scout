@@ -2203,6 +2203,28 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return rows.map((row) => mapSqliteEpisodeCopyRow(row));
   }
 
+  /** CN-02: audit events of this season's persisted runs (backfill provenance). */
+  async listSeasonRunAuditEvents(trackedSeasonId: string): Promise<
+    Array<{ id: string; auditEvents: Array<{ type: string; message: string; data?: Record<string, unknown> }> }>
+  > {
+    const rows = this.db
+      .prepare("SELECT id, payload FROM workflow_runs WHERE tracked_season_id = ?")
+      .all(trackedSeasonId) as Array<{ id: string; payload: string }>;
+    const out: Array<{ id: string; auditEvents: Array<{ type: string; message: string; data?: Record<string, unknown> }> }> = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.payload) as { id?: string; auditEvents?: Array<{ type: string; message: string; data?: Record<string, unknown> }> };
+        out.push({
+          id: parsed.id ?? row.id,
+          auditEvents: Array.isArray(parsed.auditEvents) ? parsed.auditEvents : [],
+        });
+      } catch {
+        // A malformed payload proves nothing — skip it (fail-closed).
+      }
+    }
+    return out;
+  }
+
   async listEpisodeCopiesForSeasons(trackedSeasonIds: readonly string[]): Promise<EpisodeCopy[]> {
     if (trackedSeasonIds.length === 0) return [];
     const placeholders = trackedSeasonIds.map(() => "?").join(", ");

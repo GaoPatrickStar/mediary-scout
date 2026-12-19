@@ -19,15 +19,24 @@ import type { PackageTreeFile, ResourceCandidate, TransferAttempt, TransferStatu
 import { episodeCodeFromFileName } from "./episode-code.js";
 import { isPan123AuthError } from "./pan123-client.js";
 import type { Pan123Client, Pan123Item, Pan123OfflineTask } from "./pan123-client.js";
-import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./ports.js";
+import type {
+  DriveDownloadLink,
+  SharePreviewFile,
+  SharePreviewListing,
+  StorageExecutor,
+  UnparsedVideoFile,
+} from "./ports.js";
 
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
 const DEFAULT_MIN_VIDEO_SIZE_BYTES = 10 * 1024 * 1024;
 /** /file/copy/async is server-side async — the copy is still queuing when saveShare
- *  returns. Poll the target dir this many times (aligned with the real-run probe:
- *  8 × 2500ms) before concluding nothing landed. */
-const DEFAULT_TRANSFER_SETTLE_POLL_ATTEMPTS = 8;
-const DEFAULT_TRANSFER_SETTLE_POLL_INTERVAL_MS = 2500;
+ *  returns. Use a deadline-bounded progressive backoff (20s total window, matching
+ *  the old 8 × 2500ms budget while catching instant landings in ~600–1000ms) and
+ *  confirm count/size stability across two consecutive polls for multi-file packs. */
+const DEFAULT_TRANSFER_SETTLE_DEADLINE_MS = 20_000;
+const DEFAULT_TRANSFER_SETTLE_BACKOFF_MS = [600, 1000, 1500, 2000, 2500] as const;
+const DEFAULT_TRANSFER_SETTLE_MAX_POLLS = 16;
+const DEFAULT_TRANSFER_STABILITY_CONFIRM_MS = 800;
 const OFFLINE_TASK_DELETE_MAX_ATTEMPTS = 3;
 const OFFLINE_TASK_DELETE_RETRY_DELAY_MS = 250;
 /** 个人云根目录 id — a plain non-empty id (unlike 光鸭's "" root). */
@@ -58,15 +67,22 @@ export interface Pan123StorageExecutorOptions {
   protectedDirectoryIds?: string[];
   minVideoSizeBytes?: number;
   videoExtensions?: string[];
-  /** Bounded settle-poll for the async copy (default 8, aligned with the probe). */
+  /** Bounded settle-poll cap (optional override; default uses progressive backoff up to deadline). */
   transferSettlePollAttempts?: number;
-  /** Interval between settle-poll reads in ms (default 2500, aligned with the probe). */
+  /** Fixed interval override in ms (optional; omitted = progressive 600→1000→1500→2000→2500ms). */
   transferSettlePollIntervalMs?: number;
+  /** Total settle deadline in ms (default 20_000ms, preserving the original 20s wait window). */
+  transferSettleDeadlineMs?: number;
+  /** Confirm count + size stability across two consecutive polls before declaring a share
+   *  transfer settled so multi-episode async folder copies do not return mid-flight (default true). */
+  confirmWholePackStability?: boolean;
   /** Offline-task poll caps (magnet path). Default 60 × 3s ≈ 3min, mirrors 光鸭. */
   offlineTaskPollMaxPolls?: number;
   offlineTaskPollIntervalMs?: number;
   /** Sleep primitive — injected so tests can advance the poll without real waiting. */
   sleep?: (ms: number) => Promise<void>;
+  /** Clock primitive — injected for deterministic deadline tests. */
+  now?: () => number;
 }
 
 interface VideoFact {
@@ -86,11 +102,14 @@ export class Pan123StorageExecutor implements StorageExecutor {
   private readonly protectedDirectoryIds: Set<string>;
   private readonly minVideoSizeBytes: number;
   private readonly videoExtensions: Set<string>;
-  private readonly transferSettlePollAttempts: number;
-  private readonly transferSettlePollIntervalMs: number;
+  private readonly transferSettlePollAttempts: number | undefined;
+  private readonly transferSettlePollIntervalMs: number | undefined;
+  private readonly transferSettleDeadlineMs: number;
+  private readonly confirmWholePackStability: boolean;
   private readonly offlineTaskPollMaxPolls: number;
   private readonly offlineTaskPollIntervalMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly now: () => number;
   private nextTransferNumber = 1;
 
   constructor(options: Pan123StorageExecutorOptions) {
@@ -104,13 +123,70 @@ export class Pan123StorageExecutor implements StorageExecutor {
     this.videoExtensions = new Set(
       (options.videoExtensions ?? DEFAULT_VIDEO_EXTENSIONS).map((ext) => ext.toLowerCase()),
     );
-    this.transferSettlePollAttempts =
-      options.transferSettlePollAttempts ?? DEFAULT_TRANSFER_SETTLE_POLL_ATTEMPTS;
-    this.transferSettlePollIntervalMs =
-      options.transferSettlePollIntervalMs ?? DEFAULT_TRANSFER_SETTLE_POLL_INTERVAL_MS;
+    this.transferSettlePollAttempts = options.transferSettlePollAttempts;
+    this.transferSettlePollIntervalMs = options.transferSettlePollIntervalMs;
+    this.transferSettleDeadlineMs =
+      options.transferSettleDeadlineMs ?? DEFAULT_TRANSFER_SETTLE_DEADLINE_MS;
+    this.confirmWholePackStability = options.confirmWholePackStability ?? true;
     this.offlineTaskPollMaxPolls = options.offlineTaskPollMaxPolls ?? 60;
     this.offlineTaskPollIntervalMs = options.offlineTaskPollIntervalMs ?? 3000;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  /** CN-01 read-only share preview: list a 123 share's files WITHOUT transferring.
+   *  Dead / denied / unparseable shares return `unavailable` (never throw); auth errors
+   *  still surface so the drive can freeze. Folder children are expanded one level,
+   *  bounded by `maxRequests` (hitting the bound marks the listing `partial`). */
+  async previewShare(input: { url: string; password?: string; maxRequests?: number }): Promise<SharePreviewListing> {
+    const parsed = parsePan123ShareUrl(input.url);
+    if (!parsed) return { status: "unavailable", files: [], reason: "unparseable_share_url", requests: 0 };
+    const sharePwd = input.password || parsed.sharePwd;
+    const maxRequests = Math.max(1, input.maxRequests ?? 4);
+    const files: SharePreviewFile[] = [];
+    let requests = 0;
+    let truncated = false;
+    try {
+      const root = await this.client.listShareDir({ shareKey: parsed.shareKey, sharePwd });
+      requests += 1;
+      const folders: Pan123Item[] = [];
+      for (const item of root) {
+        if (item.isFolder) {
+          folders.push(item);
+          files.push({ path: item.name, name: item.name, isFolder: true });
+        } else {
+          files.push({
+            path: item.name,
+            name: item.name,
+            ...(item.size > 0 ? { sizeBytes: item.size } : {}),
+          });
+        }
+      }
+      for (const folder of folders) {
+        if (requests >= maxRequests) {
+          truncated = true;
+          break;
+        }
+        const children = await this.client.listShareDir({
+          shareKey: parsed.shareKey,
+          sharePwd,
+          parentFileId: folder.id,
+        });
+        requests += 1;
+        for (const child of children) {
+          const path = `${folder.name}/${child.name}`;
+          if (child.isFolder) {
+            files.push({ path, name: child.name, isFolder: true });
+          } else {
+            files.push({ path, name: child.name, ...(child.size > 0 ? { sizeBytes: child.size } : {}) });
+          }
+        }
+      }
+      return { status: truncated ? "partial" : "complete", files, requests };
+    } catch (error) {
+      if (isPan123AuthError(error)) throw error;
+      return { status: "unavailable", files: [], reason: "share_listing_failed", requests };
+    }
   }
 
   async getSpace(): Promise<{ totalBytes: number; usedBytes: number } | null> {
@@ -214,20 +290,56 @@ export class Pan123StorageExecutor implements StorageExecutor {
       // Already failed — no point polling. Still diff once so a PARTIAL landing
       // (some files copied before the block) is reported alongside the failure.
       materializedFileIds = (await this.listVideoFiles(safe))
-        .filter((f) => !before.has(f.id))
+        .filter((f) => Boolean(f.id) && !before.has(f.id))
         .map((f) => f.id);
     } else {
       // Both copy/async and offline task completion can race the directory index:
-      // poll until new videos appear. Exhausting the budget while still empty =
-      // genuinely nothing landed → no_target_change is correct.
-      for (let attempt = 0; attempt < this.transferSettlePollAttempts; attempt++) {
+      // poll with progressive backoff bounded by a total deadline (default 20s), and
+      // for async share copies confirm count + total size stabilize across two
+      // consecutive polls so multi-episode packs do not return mid-flight.
+      const maxPolls = this.transferSettlePollAttempts ?? DEFAULT_TRANSFER_SETTLE_MAX_POLLS;
+      const startedAtMs = this.now();
+      let simulatedElapsedMs = 0;
+      let previousSignature: string | null = null;
+      const needStabilityConfirm = !useOffline && this.confirmWholePackStability;
+
+      for (let attempt = 0; attempt < maxPolls; attempt++) {
         const after = await this.listVideoFiles(safe);
-        materializedFileIds = after.filter((f) => !before.has(f.id)).map((f) => f.id);
-        if (materializedFileIds.length > 0) {
+        const newVideos = after.filter((f) => Boolean(f.id) && !before.has(f.id));
+        materializedFileIds = newVideos.map((f) => f.id);
+
+        if (newVideos.length > 0) {
+          const totalBytes = newVideos.reduce((sum, f) => sum + (Number.isFinite(f.sizeBytes) ? f.sizeBytes : 0), 0);
+          const signature = `${newVideos.length}:${totalBytes}:${materializedFileIds.slice().sort().join(",")}`;
+          if (!needStabilityConfirm || previousSignature === signature) {
+            break;
+          }
+          previousSignature = signature;
+        }
+
+        if (attempt >= maxPolls - 1) {
           break;
         }
-        if (attempt < this.transferSettlePollAttempts - 1) {
-          await this.sleep(this.transferSettlePollIntervalMs);
+        const elapsedMs = Math.max(this.now() - startedAtMs, simulatedElapsedMs);
+        const remainingMs = this.transferSettleDeadlineMs - elapsedMs;
+        if (this.transferSettlePollAttempts === undefined && remainingMs <= 0) {
+          break;
+        }
+        const baseStepMs =
+          this.transferSettlePollIntervalMs !== undefined
+            ? this.transferSettlePollIntervalMs
+            : previousSignature !== null
+              ? DEFAULT_TRANSFER_STABILITY_CONFIRM_MS
+              : DEFAULT_TRANSFER_SETTLE_BACKOFF_MS[
+                  Math.min(attempt, DEFAULT_TRANSFER_SETTLE_BACKOFF_MS.length - 1)
+                ]!;
+        const sleepMs =
+          this.transferSettlePollAttempts === undefined
+            ? Math.min(baseStepMs, Math.max(0, remainingMs))
+            : baseStepMs;
+        if (sleepMs > 0) {
+          await this.sleep(sleepMs);
+          simulatedElapsedMs += sleepMs;
         }
       }
     }

@@ -420,11 +420,22 @@ export async function streamProxiedDownload(input: {
   corsHeaders?: Record<string, string>;
   /** Override the upstream sub-range chunk size (defaults to 16 MiB). */
   chunkSizeBytes?: number;
+  /** Number of upcoming sub-range chunks downloaded concurrently ahead of the chunk being
+   *  streamed (defaults to 3 for production-sized chunks; tiny test chunks stay sequential
+   *  unless explicitly opted in). */
+  prefetchChunks?: number;
 }): Promise<Response> {
   const fetchImpl = input.fetchImpl ?? defaultGuardedProxyFetch;
   const cache = input.cache ?? getDownloadLinkCache();
   const isHead = input.method.toUpperCase() === "HEAD";
   const chunkSizeBytes = input.chunkSizeBytes ?? DEFAULT_PROXY_CHUNK_BYTES;
+  // Quark/UC CDNs throttle each individual connection (~1.5–2 MB/s measured from this
+  // host), while 4 parallel sub-range connections sustain ~5–6 MB/s aggregate. Prefetch
+  // upcoming chunks into bounded buffers so playback speed is no longer capped by one socket.
+  const prefetchChunks = Math.max(
+    0,
+    Math.min(6, input.prefetchChunks ?? (chunkSizeBytes >= 1024 * 1024 ? 3 : 0)),
+  );
 
   const attemptFetch = (
     targetLink: DriveDownloadLink,
@@ -454,6 +465,22 @@ export async function streamProxiedDownload(input: {
       ...(parentSignal ? { parentSignal } : {}),
     });
 
+  // Single-flight mid-stream link refresh: with concurrent sub-range fetches a stale
+  // signed link / rotated `__puus` makes several chunks hit 403/412 at once — refresh ONCE.
+  let activeLink: DriveDownloadLink = input.link;
+  let refreshInFlight: Promise<DriveDownloadLink> | null = null;
+  const refreshDownloadLinkOnce = (deadlineMs: number, parentSignal?: AbortSignal) => {
+    if (!refreshInFlight) {
+      const pending = refreshDownloadLink(deadlineMs, parentSignal).finally(() => {
+        if (refreshInFlight === pending) {
+          refreshInFlight = null;
+        }
+      });
+      refreshInFlight = pending;
+    }
+    return refreshInFlight;
+  };
+
   const fetchWithSelfHeal = async (
     currentLink: DriveDownloadLink,
     upstreamRange: string | null,
@@ -473,9 +500,16 @@ export async function streamProxiedDownload(input: {
       await attempt.upstream.body?.cancel().catch(() => undefined);
       attempt.controller.abort();
       attempt.cleanup();
-      link = await refreshDownloadLink(deadlineMs, parentSignal);
+      // Another concurrent chunk may already have refreshed the link: reuse it instead of
+      // invalidating the fresh link cache entry again.
+      link =
+        link === activeLink
+          ? await refreshDownloadLinkOnce(deadlineMs, parentSignal)
+          : activeLink;
+      activeLink = link;
       attempt = await attemptFetch(link, upstreamRange, deadlineMs, parentSignal);
     }
+    activeLink = link;
     return { link, ...attempt };
   };
 
@@ -509,7 +543,7 @@ export async function streamProxiedDownload(input: {
     true,
     input.signal,
   );
-  let activeLink = firstAttempt.link;
+  activeLink = firstAttempt.link;
   const { upstream, controller, cleanup } = firstAttempt;
 
   const outHeaders = new Headers(input.corsHeaders);
@@ -651,6 +685,18 @@ export async function streamProxiedDownload(input: {
       let nextByte = firstContentRange.start + currentChunkRemaining;
       let cancelled = false;
 
+      interface PrefetchedChunk {
+        start: number;
+        end: number;
+        data: Uint8Array;
+      }
+      const prefetched: Array<{
+        start: number;
+        end: number;
+        promise: Promise<PrefetchedChunk>;
+      }> = [];
+      let prefetchCursor = nextByte;
+
       const closeCurrentChunk = async (abortReason?: unknown) => {
         const r = currentReader;
         const c = currentController;
@@ -741,6 +787,95 @@ export async function streamProxiedDownload(input: {
         nextByte = chunkStart + spanBytes;
       };
 
+      /** Download one bounded sub-range fully into memory (used by the parallel prefetch
+       *  pipeline; window size is capped at `prefetchChunks` so buffered bytes stay bounded). */
+      const fetchChunkToBuffer = (chunkStart: number, chunkEnd: number): Promise<PrefetchedChunk> => {
+        const chunkRange = `bytes=${chunkStart}-${chunkEnd}`;
+        const expectedSpan = chunkEnd - chunkStart + 1;
+        return (async () => {
+          const chunkDeadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
+          const next = await fetchWithSelfHeal(
+            activeLink,
+            chunkRange,
+            chunkDeadline,
+            false,
+            streamAbort.signal,
+          );
+          try {
+            const nextCr =
+              next.upstream.status === 206
+                ? parseContentRangeHeader(next.upstream.headers.get("content-range"))
+                : null;
+            const nextEtag = next.upstream.headers.get("etag")?.trim() || null;
+            const nextRawCl = next.upstream.headers.get("content-length");
+            const nextLengthMismatch =
+              nextRawCl !== null &&
+              (!/^\d+$/.test(nextRawCl.trim()) || Number(nextRawCl.trim()) !== expectedSpan);
+            if (
+              cancelled ||
+              !next.upstream.body ||
+              !nextCr ||
+              nextCr.start !== chunkStart ||
+              nextCr.end !== chunkEnd ||
+              nextCr.total !== totalSize ||
+              nextEtag !== expectedEtag ||
+              nextLengthMismatch
+            ) {
+              await next.upstream.body?.cancel().catch(() => undefined);
+              next.controller.abort();
+              if (cancelled) {
+                throw new Error("VIRTUAL_EMBY_PROXY: prefetched chunk cancelled");
+              }
+              if (nextEtag !== expectedEtag) {
+                throw new Error("VIRTUAL_EMBY_PROXY: upstream file changed mid-stream (ETag mismatch)");
+              }
+              throw new Error(
+                `VIRTUAL_EMBY_PROXY: unexpected upstream response for sub-range ${chunkRange} (HTTP ${next.upstream.status})`,
+              );
+            }
+            const reader = next.upstream.body.getReader();
+            const data = new Uint8Array(expectedSpan);
+            let offset = 0;
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!value || value.byteLength === 0) continue;
+              if (offset + value.byteLength > expectedSpan) {
+                throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN exceeded declared sub-range length");
+              }
+              data.set(value, offset);
+              offset += value.byteLength;
+            }
+            if (offset < expectedSpan) {
+              throw new Error(
+                "VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range before Content-Range end",
+              );
+            }
+            return { start: chunkStart, end: chunkEnd, data };
+          } catch (error) {
+            next.controller.abort(error);
+            throw error;
+          } finally {
+            next.cleanup();
+          }
+        })();
+      };
+
+      const fillPrefetch = () => {
+        if (prefetchChunks <= 0) return;
+        while (!cancelled && prefetchCursor <= clientEnd && prefetched.length < prefetchChunks) {
+          const chunkStart = prefetchCursor;
+          const chunkEnd = Math.min(clientEnd, chunkStart + chunkSizeBytes - 1);
+          const promise = fetchChunkToBuffer(chunkStart, chunkEnd);
+          // Avoid unhandled rejections when the stream has already errored/cancelled; the
+          // pull loop still observes the rejection when it awaits this entry.
+          promise.catch(() => undefined);
+          prefetched.push({ start: chunkStart, end: chunkEnd, promise });
+          prefetchCursor = chunkEnd + 1;
+        }
+      };
+      fillPrefetch();
+
       const chunkedStream = new ReadableStream<Uint8Array>({
         async pull(streamController) {
           try {
@@ -750,6 +885,32 @@ export async function streamProxiedDownload(input: {
                 if (nextByte > clientEnd) {
                   releaseStreamAbort();
                   streamController.close();
+                  return;
+                }
+                if (prefetchChunks > 0) {
+                  fillPrefetch();
+                  const head = prefetched.shift();
+                  if (!head) {
+                    throw new Error("VIRTUAL_EMBY_PROXY: prefetch queue unexpectedly empty");
+                  }
+                  let chunk: PrefetchedChunk;
+                  try {
+                    chunk = await head.promise;
+                  } catch (error) {
+                    prefetched.length = 0;
+                    throw error;
+                  }
+                  if (cancelled) {
+                    return;
+                  }
+                  if (chunk.start !== nextByte) {
+                    throw new Error(
+                      `VIRTUAL_EMBY_PROXY: prefetch chunk out of order (expected ${nextByte}, got ${chunk.start})`,
+                    );
+                  }
+                  nextByte = chunk.end + 1;
+                  fillPrefetch();
+                  streamController.enqueue(chunk.data);
                   return;
                 }
                 await openNextChunk();
@@ -791,6 +952,7 @@ export async function streamProxiedDownload(input: {
             }
           } catch (error) {
             streamAbort.abort(error);
+            prefetched.length = 0;
             await closeCurrentChunk(error);
             releaseStreamAbort();
             if (!cancelled) {
@@ -800,6 +962,7 @@ export async function streamProxiedDownload(input: {
         },
         async cancel(reason) {
           cancelled = true;
+          prefetched.length = 0;
           streamAbort.abort(reason);
           await closeCurrentChunk(reason);
           releaseStreamAbort();

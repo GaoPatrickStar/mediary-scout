@@ -109,6 +109,8 @@ export interface RunAcquisitionV2WorkflowResult {
   landedFileCount?: number;
   landedBytes?: number;
   auditEvents: AuditEvent[];
+  /** Pre-rename original file names observed during this run (fileId -> basename). */
+  originalFileNames?: Record<string, string>;
   /** Drives on which season target directories were materialized during this run. */
   touchedTargetDrives?: RunAcquisitionV2Result["touchedTargetDrives"];
   /** Present only on a replace_request run (see orchestrator). */
@@ -304,6 +306,7 @@ export async function runAcquisitionV2Workflow(
     obtained: after.obtained,
     providerAhead: after.providerAhead,
     auditEvents: v2.auditEvents,
+    ...(v2.originalFileNames ? { originalFileNames: v2.originalFileNames } : {}),
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
     ...(landed ? { landedFileCount: landed.fileCount, landedBytes: landed.totalBytes } : {}),
     ...(v2.replacement ? { replacement: v2.replacement } : {}),

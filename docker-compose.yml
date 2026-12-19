@@ -90,6 +90,9 @@ services:
       pansou:
         condition: service_started
     environment:
+      # Family accounts v1 cutover: explicit runtime flags, verified by docker inspect.
+      MEDIA_TRACK_MULTI_USER: "1"
+      MEDIA_TRACK_ALLOWED_ORIGINS: "https://scout.haydenlg.com"
       # App self-creates its schema on first query (CREATE TABLE IF NOT EXISTS).
       MEDIA_TRACK_POSTGRES_URL: postgres://mediatrack:mediatrack@postgres:5432/mediatrack
       # Bundled PanSou via the compose service name (override per-instance in 设置).

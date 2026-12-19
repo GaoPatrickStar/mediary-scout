@@ -72,6 +72,8 @@ export interface BridgedV2Result {
   notification: NotificationEvent;
   notifications: NotificationEvent[];
   auditEvents: AuditEvent[];
+  /** Pre-rename original file names observed during this run (fileId -> basename). */
+  originalFileNames?: Record<string, string>;
   /** Drives on which season target directories were materialized during this run. */
   touchedTargetDrives?: RunAcquisitionV2WorkflowResult["touchedTargetDrives"];
   /** Present only on a replace_request run (attached by runTvAcquisitionV2). */
@@ -161,6 +163,7 @@ export function bridgeV2WorkflowToResult(input: {
     // Leftover recovery and redundant per-drive graduations reconcile silently.
     notifications: input.mode === "staging_recovery" || redundantCompletion ? [] : [notification],
     auditEvents: v2.auditEvents,
+    ...(v2.originalFileNames ? { originalFileNames: v2.originalFileNames } : {}),
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
   };
 }
