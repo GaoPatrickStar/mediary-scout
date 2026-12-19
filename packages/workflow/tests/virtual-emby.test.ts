@@ -269,7 +269,7 @@ describe("Virtual Emby Server", () => {
     expect(pub.kind).toBe("json");
     expect(statusOf(pub)).toBe(200);
     if (pub.kind === "json") {
-      expect((pub.body as Record<string, unknown>)["ServerName"]).toContain("Mediary Scout");
+      expect((pub.body as Record<string, unknown>)["ServerName"]).toContain("向阳追风");
       expect((pub.body as Record<string, unknown>)["Id"]).toMatch(/^[0-9a-f]{32}$/);
     }
 

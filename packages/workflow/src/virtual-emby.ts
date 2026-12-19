@@ -73,7 +73,7 @@ export const VIRTUAL_EMBY_SETTING_KEYS = {
   token: "virtual_emby_token",
 } as const;
 
-export const VIRTUAL_EMBY_SERVER_NAME = "Mediary Scout (巡影)";
+export const VIRTUAL_EMBY_SERVER_NAME = "向阳追风";
 export const VIRTUAL_EMBY_VERSION = "4.8.10.0";
 const DEFAULT_TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p";
 const EMBY_TICKS_PER_SECOND = 10_000_000;

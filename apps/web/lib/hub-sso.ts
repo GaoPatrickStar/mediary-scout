@@ -1,10 +1,10 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
-import { VIRTUAL_EMBY_SETTING_KEYS } from "@media-track/workflow";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { VIRTUAL_EMBY_SETTING_KEYS, ensureVirtualEmbyToken } from "@media-track/workflow";
 import { getFamilyStore, type FamilySql } from "./family-share-store";
 import { cancelFamilyViewerStreams } from "./family-share-streams";
 import { fingerprintEmbyMasterToken } from "./family-share-token";
 import type { ApiErrorCategory, HubMemberInfo, HubMemberList } from "./family-share-types";
-import { getSessionSecret } from "./workflow-runtime";
+import { getSessionSecret, getWorkflowRepository } from "./workflow-runtime";
 
 export const HUB_STATE_COOKIE = "mt_hub_state";
 export const HUB_STATE_MAX_AGE = 600;
@@ -393,4 +393,73 @@ export async function hubManagedAccountIds(): Promise<Set<string>> {
   } catch {
     return new Set<string>();
   }
+}
+
+function sameSecret(left: string, right: string): boolean {
+  const a = createHash("sha256").update(left, "utf8").digest();
+  const b = createHash("sha256").update(right, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
+/** HUB → Scout server-to-server client authentication (CN-03). */
+export function hubClientAuthorized(request: Request): boolean {
+  const clientId = process.env.HUB_SSO_CLIENT_ID?.trim();
+  const clientSecret = process.env.HUB_SSO_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) return false;
+  const header = request.headers.get("authorization") ?? "";
+  if (!header.toLowerCase().startsWith("basic ")) return false;
+  let decoded: string;
+  try {
+    decoded = Buffer.from(header.slice(6).trim(), "base64").toString("utf8");
+  } catch {
+    return false;
+  }
+  const index = decoded.indexOf(":");
+  if (index <= 0) return false;
+  return decoded.slice(0, index) === clientId && sameSecret(decoded.slice(index + 1), clientSecret);
+}
+
+function hubEmbyServerUrl(): string {
+  const raw = (process.env.MEDIA_TRACK_ALLOWED_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean);
+  for (const entry of raw) {
+    try {
+      const url = new URL(entry.includes("://") ? entry : `https://${entry}`);
+      if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password && url.pathname === "/" && !url.search && !url.hash) {
+        return `${url.origin}/emby`;
+      }
+    } catch { /* try next origin */ }
+  }
+  throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "播放器服务地址尚未配置。");
+}
+
+export interface HubEmbyAccess {
+  serverUrl: string;
+  username: string;
+  token: string;
+  hasActiveGrant: boolean;
+}
+
+/** CN-03: resolve one HUB member's player connection info. Never logs the token. */
+export async function getHubEmbyAccess(hubUserId: string): Promise<HubEmbyAccess> {
+  if (!isHubSsoEnabled()) throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "HUB 登录服务尚未启用。");
+  if (hubUserId === "hub-admin") throw new HubSsoError(403, "HUB_MEMBER_UNAVAILABLE", "authorization", "HUB 账号不可用。");
+  const members = await fetchHubMembers();
+  const identity = members.find((member) => member.id === hubUserId);
+  if (!identity || !identity.enabled) {
+    throw new HubSsoError(403, "HUB_MEMBER_UNAVAILABLE", "authorization", "HUB 账号不可用。");
+  }
+  const resolved = await resolveHubLoginAccount(identity);
+  const repo = getWorkflowRepository();
+  const account = await repo.getAccountById(resolved.accountId);
+  if (!account) throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "巡影账号尚未就绪。");
+  const token = await ensureVirtualEmbyToken(repo, resolved.accountId);
+  const hasActiveGrant = await getFamilyStore().read(async (tx) => {
+    if (!(await hubSchemaReady(tx))) return false;
+    const rows = await tx.query(
+      "SELECT 1 FROM family_share_grants WHERE member_account_id = $1 AND grant_state = $2 LIMIT 1",
+      [resolved.accountId, "active"],
+    );
+    return rows.length > 0;
+  });
+  return { serverUrl: hubEmbyServerUrl(), username: account.username, token, hasActiveGrant };
 }
