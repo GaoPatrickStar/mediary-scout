@@ -102,10 +102,13 @@ export const FAMILY_MEDIA_STATE_COPY = {
 export const FAMILY_PANEL_COPY = {
   sectionTitle: "家庭成员与网盘共享",
   sectionNote:
-    "按单条网盘绑定向家庭成员授予只读观影与个人进度权限；成员无需绑定网盘，且无法查看你的网盘凭据。",
+    "成员来自 HUB（启用状态以 HUB 为准）；按单条网盘绑定向成员授予只读观影与个人进度权限，成员无需绑定网盘，且无法查看你的网盘凭据。",
   emptyMembers: "尚未创建任何家庭成员账号。",
   emptyGrants: "尚未向任何家庭成员共享网盘",
   emptyOwnerDrives: "当前尚未连接可用网盘，请先在「网盘」分区完成连接后再发起共享。",
+  hubMembersEmpty:
+    "HUB 暂未返回可用成员；请确认 HUB 中已启用成员，然后点击「刷新共享状态」。",
+  hubMemberNeverSignedIn: "未建立巡影映射（首次登录或授权时自动建立）",
   memberCreatedHint: (username: string) =>
     `已创建家庭成员「${username}」（当前站主会话保持不变）。请将登录地址、用户名与初始密码交给对方。`,
   grantCommittedHint: (memberName: string, driveLabel: string, version: string, changed: boolean) =>

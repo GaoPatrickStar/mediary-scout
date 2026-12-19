@@ -10,22 +10,17 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
-  ShieldBan,
-  ShieldCheck,
-  UserPlus,
   X,
 } from "lucide-react";
 import {
   VERIFY_BACKOFF_MS,
   classifyRevokeResponse,
-  createFamilyMember,
   getFamilyOperationById,
   getFamilyOperationByKey,
   grantFamilyStorage,
   listFamilyGrants,
-  listFamilyMembers,
+  listHubMembers,
   revokeFamilyGrant,
-  setFamilyMemberStatus,
 } from "../lib/family-share-client";
 import {
   FAMILY_PANEL_COPY,
@@ -37,7 +32,8 @@ import {
   generateIdempotencyKey,
   mergeGrantListMonotonic,
   type FamilyGrant,
-  type FamilyMember,
+  type FamilyGrantTargetPayload,
+  type HubMemberInfo,
   type OwnerDriveOption,
 } from "../lib/family-share-types";
 
@@ -69,24 +65,24 @@ interface BannerMessage {
   text: string;
 }
 
-function isValidUsernameInput(raw: string): boolean {
-  if (raw.length < 2 || raw.length > 128) return false;
-  if (raw !== raw.trim()) return false;
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return false;
-  }
-  return true;
-}
-
 function formatDriveDisplay(drive: OwnerDriveOption | undefined, storageId: string): string {
   if (!drive) return `网盘 ${storageId}`;
   const base = drive.label?.trim() || drive.providerLabel;
   return drive.maskedUid ? `${base}（${drive.maskedUid}）` : base;
 }
 
+function formatHubMemberLabel(member: HubMemberInfo): string {
+  const display = member.displayName?.trim();
+  if (display && display !== member.username) {
+    return `${display}（${member.username}）`;
+  }
+  return member.username;
+}
+
 export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
-  const [members, setMembers] = useState<FamilyMember[]>([]);
+  // CN-02: members come read-only from HUB (`GET /api/family/hub-members`).
+  const [hubMembers, setHubMembers] = useState<HubMemberInfo[]>([]);
+  const [hubSyncedAt, setHubSyncedAt] = useState<string | null>(null);
   const [grantsById, setGrantsById] = useState<Map<string, FamilyGrant>>(() => new Map());
   const highestVersionByIdRef = useRef<Map<string, bigint>>(new Map());
 
@@ -98,17 +94,8 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
     requestId: string | null;
   } | null>(null);
 
-  // Create member form state
-  const [newUsername, setNewUsername] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [creatingMember, setCreatingMember] = useState(false);
-  const [memberBanner, setMemberBanner] = useState<BannerMessage | null>(null);
-
-  // Per-member disable/enable busy tracker
-  const [busyMemberIds, setBusyMemberIds] = useState<Record<string, boolean>>({});
-
-  // Grant creation / re-grant selector state
-  const [selectedMemberId, setSelectedMemberId] = useState("");
+  // Grant creation / re-grant selector state (member picker keyed by HUB user id)
+  const [selectedHubUserId, setSelectedHubUserId] = useState("");
   const [selectedStorageId, setSelectedStorageId] = useState(ownerDrives[0]?.id ?? "");
   const [grantSubmittingKey, setGrantSubmittingKey] = useState<string | null>(null);
   const [grantBanner, setGrantBanner] = useState<BannerMessage | null>(null);
@@ -137,13 +124,32 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
     return map;
   }, [ownerDrives]);
 
-  const memberById = useMemo(() => {
-    const map = new Map<string, FamilyMember>();
-    for (const m of members) {
-      map.set(m.memberId, m);
+  const hubMemberByUserId = useMemo(() => {
+    const map = new Map<string, HubMemberInfo>();
+    for (const m of hubMembers) {
+      map.set(m.hubUserId, m);
     }
     return map;
-  }, [members]);
+  }, [hubMembers]);
+
+  const hubMemberByAccountId = useMemo(() => {
+    const map = new Map<string, HubMemberInfo>();
+    for (const m of hubMembers) {
+      if (m.accountId) map.set(m.accountId, m);
+    }
+    return map;
+  }, [hubMembers]);
+
+  const memberNameForGrant = useCallback(
+    (grant: FamilyGrant): string => {
+      const byHub = grant.hubUserId ? hubMemberByUserId.get(grant.hubUserId) : undefined;
+      if (byHub) return formatHubMemberLabel(byHub);
+      const byAccount = hubMemberByAccountId.get(grant.memberId);
+      if (byAccount) return formatHubMemberLabel(byAccount);
+      return grant.memberId;
+    },
+    [hubMemberByUserId, hubMemberByAccountId],
+  );
 
   const grants = useMemo(
     () => [...grantsById.values()].sort((a, b) => a.grantId.localeCompare(b.grantId)),
@@ -202,7 +208,7 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
       const controller = registerController();
       try {
         const [membersRes, grantsRes] = await Promise.all([
-          listFamilyMembers(controller.signal),
+          listHubMembers(controller.signal),
           listFamilyGrants(controller.signal),
         ]);
         if (!mountedRef.current) return false;
@@ -220,7 +226,8 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
         }
 
         setLoadError(null);
-        setMembers(membersRes.data.items);
+        setHubMembers(membersRes.data.items);
+        setHubSyncedAt(membersRes.data.syncedAt);
         setGrantsById((prev) => {
           const merged = mergeGrantListMonotonic(
             prev,
@@ -231,11 +238,11 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
           return merged.grantsById;
         });
 
-        setSelectedMemberId((prev) => {
-          if (prev && membersRes.data.items.some((m) => m.memberId === prev)) {
+        setSelectedHubUserId((prev) => {
+          if (prev && membersRes.data.items.some((m) => m.hubUserId === prev)) {
             return prev;
           }
-          return membersRes.data.items[0]?.memberId ?? "";
+          return membersRes.data.items[0]?.hubUserId ?? "";
         });
 
         return true;
@@ -571,121 +578,44 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
     });
   };
 
-  const handleCreateMember = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (creatingMember) return;
-    setMemberBanner(null);
-
-    if (!isValidUsernameInput(newUsername)) {
-      setMemberBanner({
-        tone: "error",
-        text: "用户名需为 2–128 个字符，且不能包含首尾空格或控制字符。",
-      });
-      return;
-    }
-    if (newPassword.length < 6 || newPassword.length > 1024) {
-      setMemberBanner({
-        tone: "error",
-        text: "初始密码长度需在 6–1024 个字符之间。",
-      });
-      return;
-    }
-
-    setCreatingMember(true);
-    const controller = registerController();
-    try {
-      const key = generateIdempotencyKey("mem");
-      const res = await createFamilyMember(
-        { username: newUsername, password: newPassword },
-        key,
-        controller.signal,
-      );
-      if (!mountedRef.current) return;
-
-      if (res.ok) {
-        setNewUsername("");
-        setNewPassword("");
-        setMemberBanner({
-          tone: "success",
-          text: FAMILY_PANEL_COPY.memberCreatedHint(res.data.username),
-        });
-        await refreshAuthoritativeState();
-      } else {
-        setMemberBanner({
-          tone: "error",
-          text: formatErrorWithRequestId(res.message, res.requestId),
-        });
-      }
-    } finally {
-      releaseController(controller);
-      if (mountedRef.current) {
-        setCreatingMember(false);
-      }
-    }
-  };
-
-  const handleToggleMemberStatus = async (member: FamilyMember) => {
-    if (busyMemberIds[member.memberId]) return;
-    setMemberBanner(null);
-    setBusyMemberIds((prev) => ({ ...prev, [member.memberId]: true }));
-    const controller = registerController();
-    try {
-      const key = generateIdempotencyKey("mst");
-      const nextDisabled = !member.isDisabled;
-      const res = await setFamilyMemberStatus(
-        member.memberId,
-        { isDisabled: nextDisabled },
-        key,
-        controller.signal,
-      );
-      if (!mountedRef.current) return;
-
-      if (res.ok) {
-        setMemberBanner({
-          tone: "info",
-          text: nextDisabled
-            ? `已停用家庭成员「${res.data.username}」：已注销其会话并轮换个人令牌，历史观看进度已保留。`
-            : `已恢复启用家庭成员「${res.data.username}」（旧令牌不会自动恢复，需使用新令牌或重新登录）。`,
-        });
-        await refreshAuthoritativeState();
-      } else {
-        setMemberBanner({
-          tone: "error",
-          text: formatErrorWithRequestId(res.message, res.requestId),
-        });
-      }
-    } finally {
-      releaseController(controller);
-      if (mountedRef.current) {
-        setBusyMemberIds((prev) => ({ ...prev, [member.memberId]: false }));
-      }
-    }
-  };
-
   const handleGrantStorage = async (params: {
-    memberId: string;
+    hubUserId?: string;
+    memberId?: string;
     storageId: string;
     expectedGrantVersion: string | null;
     actionKey: string;
   }) => {
     if (grantSubmittingKey !== null) return;
+    if (!params.hubUserId && !params.memberId) return;
     setGrantBanner(null);
     setGrantSubmittingKey(params.actionKey);
     const controller = registerController();
     try {
       const idempotencyKey = generateIdempotencyKey("gnt");
-      const res = await grantFamilyStorage(
-        {
-          storageId: params.storageId,
-          memberId: params.memberId,
-          expectedGrantVersion: params.expectedGrantVersion,
-        },
-        idempotencyKey,
-        controller.signal,
-      );
+      // CN-02: HUB members go through hubUserId (server JIT-creates the mapping/account);
+      // legacy transitional local grants keep using memberId.
+      const payload: FamilyGrantTargetPayload = params.hubUserId
+        ? {
+            storageId: params.storageId,
+            hubUserId: params.hubUserId,
+            expectedGrantVersion: params.expectedGrantVersion,
+          }
+        : {
+            storageId: params.storageId,
+            memberId: params.memberId!,
+            expectedGrantVersion: params.expectedGrantVersion,
+          };
+      const res = await grantFamilyStorage(payload, idempotencyKey, controller.signal);
       if (!mountedRef.current) return;
 
-      const memberName = memberById.get(params.memberId)?.username ?? params.memberId;
+      const hubMember = params.hubUserId ? hubMemberByUserId.get(params.hubUserId) : undefined;
+      const memberName = hubMember
+        ? formatHubMemberLabel(hubMember)
+        : params.memberId
+          ? (hubMemberByAccountId.get(params.memberId)
+              ? formatHubMemberLabel(hubMemberByAccountId.get(params.memberId)!)
+              : params.memberId)
+          : (params.hubUserId ?? "");
       const driveLabel = formatDriveDisplay(driveById.get(params.storageId), params.storageId);
 
       if (res.ok) {
@@ -727,12 +657,17 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
   };
 
   const existingGrantForSelection = useMemo(() => {
-    if (!selectedMemberId || !selectedStorageId) return null;
+    const member = selectedHubUserId ? hubMemberByUserId.get(selectedHubUserId) : undefined;
+    if (!member || !selectedStorageId) return null;
     return (
-      grants.find((g) => g.memberId === selectedMemberId && g.storageId === selectedStorageId) ??
-      null
+      grants.find(
+        (g) =>
+          g.storageId === selectedStorageId &&
+          (g.hubUserId === member.hubUserId ||
+            (member.accountId !== null && g.memberId === member.accountId)),
+      ) ?? null
     );
-  }, [grants, selectedMemberId, selectedStorageId]);
+  }, [grants, hubMemberByUserId, selectedHubUserId, selectedStorageId]);
 
   if (initialLoading) {
     return (
@@ -743,7 +678,7 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
     );
   }
 
-  if (loadError && members.length === 0 && grants.length === 0) {
+  if (loadError && hubMembers.length === 0 && grants.length === 0) {
     return (
       <div className="quiet-state compact" role="alert">
         <AlertTriangle size={22} aria-hidden />
@@ -778,7 +713,7 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
     <div className="family-share-stack">
       <div className="family-share-toolbar">
         <span className="panel-note">
-          当前成员 {members.length} 位 · 授权记录 {grants.length} 条（单条网盘绑定粒度）
+          HUB 可用成员 {hubMembers.length} 位 · 授权记录 {grants.length} 条（单条网盘绑定粒度）
         </span>
         <button
           type="button"
@@ -963,98 +898,31 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
         </div>
       ) : null}
 
-      {/* Section 1: Family Members */}
+      {/* Section 1: HUB members (read-only, CN-02) */}
       <div className="family-subsection">
         <div className="family-subsection-head">
-          <h3>家庭成员账号</h3>
-          <span className="panel-note">创建成员不会替换当前站主登录会话</span>
+          <h3>HUB 成员</h3>
+          <span className="panel-note">
+            成员来自 HUB（只读）；新增、停用、启用与密码都在 HUB 中管理
+            {hubSyncedAt ? ` · 同步于 ${hubSyncedAt.slice(0, 19).replace("T", " ")} UTC` : ""}
+          </span>
         </div>
 
-        <form className="family-inline-form" onSubmit={handleCreateMember}>
-          <input
-            type="text"
-            className="setting-control"
-            value={newUsername}
-            onChange={(e) => setNewUsername(e.target.value)}
-            placeholder="成员用户名（2–128 字符）"
-            aria-label="家庭成员用户名"
-            autoComplete="off"
-            disabled={creatingMember}
-          />
-          <input
-            type="password"
-            className="setting-control"
-            value={newPassword}
-            onChange={(e) => setNewPassword(e.target.value)}
-            placeholder="初始密码（至少 6 位）"
-            aria-label="家庭成员初始密码"
-            autoComplete="new-password"
-            disabled={creatingMember}
-          />
-          <button type="submit" className="primary-button" disabled={creatingMember}>
-            {creatingMember ? (
-              <LoaderCircle size={14} className="spin" aria-hidden />
-            ) : (
-              <UserPlus size={14} aria-hidden />
-            )}
-            创建成员
-          </button>
-        </form>
-
-        {memberBanner ? (
-          <div className={`family-banner tone-${memberBanner.tone}`} role="status">
-            {memberBanner.tone === "success" ? (
-              <CheckCircle2 size={15} aria-hidden />
-            ) : memberBanner.tone === "error" ? (
-              <ShieldAlert size={15} aria-hidden />
-            ) : (
-              <Info size={15} aria-hidden />
-            )}
-            <span>{memberBanner.text}</span>
-          </div>
-        ) : null}
-
-        {members.length === 0 ? (
-          <p className="panel-note">{FAMILY_PANEL_COPY.emptyMembers}</p>
+        {hubMembers.length === 0 ? (
+          <p className="panel-note">{FAMILY_PANEL_COPY.hubMembersEmpty}</p>
         ) : (
           <div className="account-admin">
-            {members.map((member) => {
-              const busy = Boolean(busyMemberIds[member.memberId]);
-              return (
-                <div key={member.memberId} className="account-admin-row">
-                  <div className="account-admin-info">
-                    <span className="account-admin-name">{member.username}</span>
-                    <span
-                      className={`hub-badge ${member.isDisabled ? "tone-red" : "tone-green"}`}
-                    >
-                      {member.isDisabled ? "已停用" : "正常"}
-                    </span>
-                    <span className="account-admin-meta">
-                      创建于 {member.createdAt.slice(0, 10)}
-                    </span>
-                  </div>
-                  <div className="account-admin-action">
-                    <button
-                      type="button"
-                      className={member.isDisabled ? "secondary-button" : "ghost-button danger"}
-                      disabled={busy}
-                      onClick={() => {
-                        void handleToggleMemberStatus(member);
-                      }}
-                    >
-                      {busy ? (
-                        <LoaderCircle size={13} className="spin" aria-hidden />
-                      ) : member.isDisabled ? (
-                        <ShieldCheck size={13} aria-hidden />
-                      ) : (
-                        <ShieldBan size={13} aria-hidden />
-                      )}
-                      {member.isDisabled ? "恢复启用" : "停用账号"}
-                    </button>
-                  </div>
+            {hubMembers.map((member) => (
+              <div key={member.hubUserId} className="account-admin-row">
+                <div className="account-admin-info">
+                  <span className="account-admin-name">{formatHubMemberLabel(member)}</span>
+                  <span className="hub-badge tone-green">HUB 已启用</span>
+                  <span className="account-admin-meta">
+                    {member.accountId ? "已建立巡影映射" : FAMILY_PANEL_COPY.hubMemberNeverSignedIn}
+                  </span>
                 </div>
-              );
-            })}
+              </div>
+            ))}
           </div>
         )}
       </div>
@@ -1068,18 +936,17 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
 
         {ownerDrives.length === 0 ? (
           <p className="panel-note">{FAMILY_PANEL_COPY.emptyOwnerDrives}</p>
-        ) : members.length > 0 ? (
+        ) : hubMembers.length > 0 ? (
           <div className="family-grant-bar">
             <select
               className="setting-control"
-              value={selectedMemberId}
-              onChange={(e) => setSelectedMemberId(e.target.value)}
-              aria-label="选择家庭成员"
+              value={selectedHubUserId}
+              onChange={(e) => setSelectedHubUserId(e.target.value)}
+              aria-label="选择家庭成员（HUB）"
             >
-              {members.map((m) => (
-                <option key={m.memberId} value={m.memberId}>
-                  {m.username}
-                  {m.isDisabled ? "（已停用）" : ""}
+              {hubMembers.map((m) => (
+                <option key={m.hubUserId} value={m.hubUserId}>
+                  {formatHubMemberLabel(m)}
                 </option>
               ))}
             </select>
@@ -1100,21 +967,21 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
               type="button"
               className="primary-button"
               disabled={
-                !selectedMemberId ||
+                !selectedHubUserId ||
                 !selectedStorageId ||
                 grantSubmittingKey !== null ||
                 existingGrantForSelection?.grantState === "active"
               }
               onClick={() => {
                 void handleGrantStorage({
-                  memberId: selectedMemberId,
+                  hubUserId: selectedHubUserId,
                   storageId: selectedStorageId,
                   expectedGrantVersion: existingGrantForSelection?.grantVersion ?? null,
-                  actionKey: `form:${selectedMemberId}:${selectedStorageId}`,
+                  actionKey: `form:${selectedHubUserId}:${selectedStorageId}`,
                 });
               }}
             >
-              {grantSubmittingKey === `form:${selectedMemberId}:${selectedStorageId}` ? (
+              {grantSubmittingKey === `form:${selectedHubUserId}:${selectedStorageId}` ? (
                 <LoaderCircle size={14} className="spin" aria-hidden />
               ) : (
                 <Plus size={14} aria-hidden />
@@ -1146,16 +1013,15 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
             <HardDrive size={20} aria-hidden />
             <strong>{FAMILY_PANEL_COPY.emptyGrants}</strong>
             <span>
-              {members.length === 0
-                ? "请先创建家庭成员，再选择需要共享的网盘。"
+              {hubMembers.length === 0
+                ? "HUB 暂无可用成员，请先在 HUB 中启用成员并刷新共享状态。"
                 : "选择上方成员与网盘点击「添加共享」即可授权观影。"}
             </span>
           </div>
         ) : (
           <div className="account-admin">
             {grants.map((grant) => {
-              const member = memberById.get(grant.memberId);
-              const memberName = member?.username ?? grant.memberId;
+              const memberName = memberNameForGrant(grant);
               const driveLabel = formatDriveDisplay(driveById.get(grant.storageId), grant.storageId);
               const regrantKey = `regrant:${grant.grantId}`;
               return (
@@ -1189,8 +1055,13 @@ export function FamilySharePanel({ ownerDrives }: FamilySharePanelProps) {
                         className="secondary-button"
                         disabled={grantSubmittingKey !== null}
                         onClick={() => {
+                          const hubMember = grant.hubUserId
+                            ? hubMemberByUserId.get(grant.hubUserId)
+                            : hubMemberByAccountId.get(grant.memberId);
                           void handleGrantStorage({
-                            memberId: grant.memberId,
+                            ...(hubMember
+                              ? { hubUserId: hubMember.hubUserId }
+                              : { memberId: grant.memberId }),
                             storageId: grant.storageId,
                             expectedGrantVersion: grant.grantVersion,
                             actionKey: regrantKey,

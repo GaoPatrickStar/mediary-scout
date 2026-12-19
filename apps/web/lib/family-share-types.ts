@@ -52,10 +52,31 @@ export interface FamilyGrant {
   ownerId: string;
   storageId: string;
   memberId: string;
+  /** Present when the grant was created for a HUB-managed member (CN-02). */
+  hubUserId?: string | null;
   grantState: GrantState;
   grantVersion: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * CN-02: read-only member directory sourced from HUB (`GET /api/family/hub-members`).
+ * Only HUB-enabled members are returned; accountId is null until the member signs in
+ * (or is granted) once and a local mapping/account is JIT-created.
+ */
+export interface HubMemberInfo {
+  hubUserId: string;
+  username: string;
+  displayName: string;
+  enabled: boolean;
+  accountId: string | null;
+}
+
+export interface HubMemberList {
+  items: HubMemberInfo[];
+  syncedAt: string;
+  source: "hub";
 }
 
 export interface FamilyGrantList {
@@ -67,6 +88,15 @@ export interface GrantRequestPayload {
   memberId: string;
   expectedGrantVersion: string | null;
 }
+
+/**
+ * CN-02: frontend grant-create body — exactly one of hubUserId (HUB member, server
+ * JIT-creates the mapping/account) or memberId (legacy transitional local account).
+ * Kept separate from `GrantRequestPayload` so the v1.0 backend service type is untouched.
+ */
+export type FamilyGrantTargetPayload =
+  | { storageId: string; hubUserId: string; expectedGrantVersion: string | null }
+  | { storageId: string; memberId: string; expectedGrantVersion: string | null };
 
 export interface RevokeRequestPayload {
   expectedGrantVersion: string;

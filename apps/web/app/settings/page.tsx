@@ -261,6 +261,12 @@ async function PasswordChangeSection() {
   // (multi-user off) and bake it as null → never shows in production multi-user.
   await connection();
   if (!isMultiUserEnabled()) return null;
+  // CN-02: members have no local password (HUB owns credentials); only the owner keeps
+  // the local emergency-backdoor password (HUB_SSO_OWNER_FALLBACK).
+  if (process.env.MEDIA_TRACK_HUB_SSO_ENABLED === "1") {
+    const me = await getCurrentAccountSummary();
+    if (!me?.isOwner) return null;
+  }
   return (
     <section id="password" className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
       <div className="panel-header">

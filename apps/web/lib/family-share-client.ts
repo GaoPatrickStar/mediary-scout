@@ -20,7 +20,8 @@ import type {
   FamilyMutationResult,
   FamilyOperationResult,
   FamilyOverview,
-  GrantRequestPayload,
+  FamilyGrantTargetPayload,
+  HubMemberList,
   RevokeRequestPayload,
   SetMemberStatusPayload,
   ShareOperationType,
@@ -184,6 +185,17 @@ export function listFamilyMembers(signal?: AbortSignal): Promise<ApiCallResult<F
   });
 }
 
+/**
+ * CN-02: HUB member directory for the owner-facing member picker. Read-only;
+ * no passwords, emails or HUB sessions ever appear in this payload.
+ */
+export function listHubMembers(signal?: AbortSignal): Promise<ApiCallResult<HubMemberList>> {
+  return fetchJsonNoStore<HubMemberList>("/api/family/hub-members", {
+    method: "GET",
+    signal,
+  });
+}
+
 export function createFamilyMember(
   payload: CreateMemberPayload,
   idempotencyKey: string,
@@ -244,16 +256,24 @@ export function getFamilyGrant(
 }
 
 export function grantFamilyStorage(
-  payload: GrantRequestPayload,
+  payload: FamilyGrantTargetPayload,
   idempotencyKey: string,
   signal?: AbortSignal,
 ): Promise<ApiCallResult<FamilyMutationResult>> {
   assertValidKey(idempotencyKey);
-  const strictBody: GrantRequestPayload = {
-    storageId: payload.storageId,
-    memberId: payload.memberId,
-    expectedGrantVersion: payload.expectedGrantVersion,
-  };
+  // Exactly one of hubUserId / memberId — never send both, never send extra keys.
+  const strictBody: FamilyGrantTargetPayload =
+    "hubUserId" in payload
+      ? {
+          storageId: payload.storageId,
+          hubUserId: payload.hubUserId,
+          expectedGrantVersion: payload.expectedGrantVersion,
+        }
+      : {
+          storageId: payload.storageId,
+          memberId: payload.memberId,
+          expectedGrantVersion: payload.expectedGrantVersion,
+        };
   return fetchJsonNoStore<FamilyMutationResult>("/api/family/grants", {
     method: "POST",
     headers: {
