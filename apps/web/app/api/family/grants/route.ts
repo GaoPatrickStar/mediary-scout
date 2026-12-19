@@ -1,7 +1,10 @@
 import { NextRequest } from "next/server";
 import { requireFamilyOwner, runFamilyRoute, familyJson, familyQuery, familyKey, familyBody } from "../../../../lib/family-share-http";
-import { listFamilyGrants, grantFamilyStorage } from "../../../../lib/family-share-service";
+import { FamilyServiceError, listFamilyGrants, grantFamilyStorage } from "../../../../lib/family-share-service";
 import { grantSchema } from "../../../../lib/family-share-schemas";
+import type { FamilyGrantTargetPayload } from "../../../../lib/family-share-types";
+import { HubSsoError, getHubIdentityForGrant } from "../../../../lib/hub-sso";
+
 export async function GET(request: NextRequest) {
   return runFamilyRoute(request, async c => {
     requireFamilyOwner(c);
@@ -14,7 +17,18 @@ export async function POST(request: NextRequest) {
     requireFamilyOwner(c);
     familyQuery(request, []);
     const key = familyKey(request);
-    const body = await familyBody(request, grantSchema);
+    const body = (await familyBody(request, grantSchema)) as FamilyGrantTargetPayload;
+    if ("hubUserId" in body) {
+      let identity;
+      try {
+        identity = await getHubIdentityForGrant(body.hubUserId);
+      } catch (error) {
+        if (error instanceof HubSsoError) throw new FamilyServiceError(error.status, error.code, error.category, error.message);
+        throw error;
+      }
+      const hubMember = { id: identity.id, username: identity.username, name: identity.name, enabled: identity.enabled };
+      return familyJson(await grantFamilyStorage(c.actorId, key, c.requestId, body, hubMember));
+    }
     return familyJson(await grantFamilyStorage(c.actorId, key, c.requestId, body));
   });
 }

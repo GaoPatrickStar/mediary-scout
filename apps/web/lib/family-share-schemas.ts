@@ -5,5 +5,8 @@ export const createMemberSchema = z.strictObject({
   password: z.string().min(6).max(1024),
 });
 export const memberStatusSchema = z.strictObject({ isDisabled: z.boolean() });
-export const grantSchema = z.strictObject({ storageId: familyId, memberId: familyId, expectedGrantVersion: familyVersion.nullable() });
+export const grantSchema = z.union([
+  z.strictObject({ storageId: familyId, memberId: familyId, expectedGrantVersion: familyVersion.nullable() }),
+  z.strictObject({ storageId: familyId, hubUserId: familyId, expectedGrantVersion: familyVersion.nullable() }),
+]);
 export const revokeSchema = z.strictObject({ expectedGrantVersion: familyVersion });

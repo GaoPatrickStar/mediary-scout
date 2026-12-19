@@ -195,7 +195,7 @@ export type AuthOutcome =
   | { ok: false; error: string };
 
 /** Create a session row + signed httpOnly cookie value for an account. */
-async function createLoginSession(accountId: string): Promise<string> {
+export async function createLoginSession(accountId: string): Promise<string> {
   const repository = getWorkflowRepository();
   const sessionId = generateSessionId();
   const nowMs = Date.now();
@@ -427,6 +427,8 @@ export interface ManagedAccount {
   isOwner: boolean;
   createdAt: string;
   driveCount: number;
+  /** True when the account is linked to a HUB identity (CN-02). */
+  hubManaged: boolean;
 }
 
 /** Owner-only: sanitized account list for the 账号管理 panel (no password hashes).
@@ -438,6 +440,13 @@ export async function listManagedAccounts(ownerAccountId: string): Promise<Manag
     return null;
   }
   const accounts = await repo.listAccounts();
+  let hubManagedIds = new Set<string>();
+  try {
+    const { hubManagedAccountIds } = await import("./hub-sso");
+    hubManagedIds = await hubManagedAccountIds();
+  } catch {
+    hubManagedIds = new Set<string>();
+  }
   const summaries: ManagedAccount[] = [];
   for (const account of accounts) {
     const drives = await repo.listConnectedStorages(account.id);
@@ -447,6 +456,7 @@ export async function listManagedAccounts(ownerAccountId: string): Promise<Manag
       isOwner: account.isOwner,
       createdAt: account.createdAt,
       driveCount: drives.length,
+      hubManaged: hubManagedIds.has(account.id),
     });
   }
   return summaries;

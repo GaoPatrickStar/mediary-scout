@@ -5,9 +5,16 @@ import type { FamilySql } from "./family-share-store";
 import { fingerprintEmbyMasterToken } from "./family-share-token";
 import type {
   ApiErrorCategory, FamilyGrant, FamilyGrantList, FamilyMember, FamilyMemberList,
-  FamilyMutationResult, FamilyOperationResult, GrantRequestPayload, OperationType,
-  RevokeRequestPayload, SetMemberStatusPayload, CreateMemberPayload,
+  FamilyMutationResult, FamilyOperationResult, OperationType,
+  RevokeRequestPayload, SetMemberStatusPayload, CreateMemberPayload, FamilyGrantTargetPayload,
 } from "./family-share-types";
+
+export interface HubGrantMember {
+  id: string;
+  username: string;
+  name: string;
+  enabled: boolean;
+}
 
 export class FamilyServiceError extends Error {
   constructor(
@@ -481,21 +488,61 @@ async function authorizeRelation(tx: FamilySql, accounts: Map<string, Account>, 
   if (memberships.get(memberId) !== actorId) throw notFound();
 }
 
+async function ensureHubAccountInGrantTx(tx: FamilySql, ownerId: string, member: HubGrantMember): Promise<string> {
+  if (!member.enabled) throw error(409, "HUB_MEMBER_UNAVAILABLE", "conflict", "该 HUB 成员不存在或已停用。");
+  const ready = await tx.query("SELECT version FROM hub_schema_migrations WHERE version = $1", ["hub-sso-v1"]);
+  if (ready.length !== 1) throw unavailable();
+  const existing = (await tx.query(
+    "SELECT account_id FROM account_external_identities WHERE provider = $1 AND external_subject = $2",
+    ["hub", member.id],
+  ))[0];
+  const now = new Date().toISOString();
+  if (existing) {
+    const accountId = text(existing.account_id);
+    await tx.query("UPDATE accounts SET is_disabled = $1 WHERE id = $2 AND is_owner = $3", [false, accountId, false]);
+    return accountId;
+  }
+  let username = member.username.trim();
+  if (Array.from(username).length < 2 || Array.from(username).length > 128 || /[\u0000-\u001f\u007f]/.test(username)) username = `hub_${member.id}`;
+  const clash = await tx.query("SELECT id FROM accounts WHERE username = $1", [username]);
+  if (clash.length > 0) username = `hub_${member.id}`.slice(0, 128);
+  const accountId = `acct_${randomBytes(12).toString("hex")}`;
+  await tx.query(`INSERT INTO accounts (id, username, password_hash, group_id, is_owner, is_disabled, created_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7)`, [accountId, username, "!hub-sso", null, false, false, now]);
+  await tx.query(`INSERT INTO account_external_identities (provider, external_subject, account_id, created_at, updated_at)
+    VALUES ($1, $2, $3, $4, $5)`, ["hub", member.id, accountId, now, now]);
+  await tx.query("INSERT INTO family_memberships (member_account_id, owner_account_id, created_at) VALUES ($1, $2, $3)", [accountId, ownerId, now]);
+  return accountId;
+}
+
 export async function grantFamilyStorage(
-  actorId: string, key: string, requestId: string, body: GrantRequestPayload,
+  actorId: string, key: string, requestId: string, body: FamilyGrantTargetPayload, hubMember?: HubGrantMember,
 ): Promise<FamilyMutationResult> {
   validateKey(key);
-  strictBody(body, ["storageId", "memberId", "expectedGrantVersion"]);
-  identifier(body.storageId); identifier(body.memberId);
+  const isHub = "hubUserId" in body;
+  strictBody(body, isHub ? ["storageId", "hubUserId", "expectedGrantVersion"] : ["storageId", "memberId", "expectedGrantVersion"]);
+  identifier(body.storageId);
+  if (!isHub) identifier(body.memberId);
   const expected = body.expectedGrantVersion === null ? null : version(body.expectedGrantVersion);
-  const ctx = context(actorId, key, requestId, "share_grant", "/api/family/grants", { storageId: body.storageId, memberId: body.memberId, expectedGrantVersion: expected });
+  const ctx = context(actorId, key, requestId, "share_grant", "/api/family/grants",
+    isHub ? { storageId: body.storageId, hubUserId: body.hubUserId, expectedGrantVersion: expected }
+      : { storageId: body.storageId, memberId: body.memberId, expectedGrantVersion: expected });
   return mutationTransaction(ctx, async (tx) => {
-    const accounts = await lockAccounts(tx, [actorId, body.memberId]);
-    owner(accounts.get(actorId));
     const replay = await findReplay(tx, ctx);
     if (replay) return mutationResult(operation(replay, requestId));
-    await authorizeRelation(tx, accounts, actorId, body.storageId, body.memberId);
-    let current = await relationGrant(tx, actorId, body.storageId, body.memberId);
+    const actor = owner(await currentAccount(tx, actorId));
+    let memberId: string;
+    if (isHub) {
+      const hub = hubMember && hubMember.id === body.hubUserId ? hubMember : null;
+      if (!hub || !hub.enabled) throw error(409, "HUB_MEMBER_UNAVAILABLE", "conflict", "该 HUB 成员不存在或已停用。");
+      memberId = await ensureHubAccountInGrantTx(tx, actor.id, hub);
+    } else {
+      memberId = body.memberId;
+    }
+    const accounts = await lockAccounts(tx, [actorId, memberId]);
+    owner(accounts.get(actorId));
+    await authorizeRelation(tx, accounts, actorId, body.storageId, memberId);
+    let current = await relationGrant(tx, actorId, body.storageId, memberId);
     let created = false;
     if (!current) {
       if (expected !== null) throw error(409, "GRANT_VERSION_CONFLICT", "conflict", "首次授权版本必须为空。");
@@ -504,9 +551,9 @@ export async function grantFamilyStorage(
         (id, owner_account_id, storage_id, member_account_id, grant_state, grant_version, created_at, updated_at)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         ON CONFLICT (owner_account_id, storage_id, member_account_id) DO NOTHING RETURNING id`,
-      [randomUUID(), actorId, body.storageId, body.memberId, "active", "1", now, now]);
+      [randomUUID(), actorId, body.storageId, memberId, "active", "1", now, now]);
       created = inserted.length === 1;
-      current = await relationGrant(tx, actorId, body.storageId, body.memberId);
+      current = await relationGrant(tx, actorId, body.storageId, memberId);
       if (!current) throw unavailable();
     }
     const change = created ? { grant: current, changed: true } : await changeGrant(tx, current, expected, "active");

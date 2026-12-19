@@ -265,6 +265,25 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
   started = true;
   const pollMs = options?.pollMs ?? 3000;
   console.log(`[background-worker] started (poll ${pollMs}ms)`);
+  if (process.env.MEDIA_TRACK_HUB_SSO_ENABLED === "1") {
+    let hubSyncing = false;
+    const syncHub = async () => {
+      if (hubSyncing) return;
+      hubSyncing = true;
+      try {
+        const { syncHubSsoOnce } = await import("./hub-sso");
+        await syncHubSsoOnce();
+      } catch (error) {
+        console.info(JSON.stringify({ event: "hub_sso_sync_failed", error: error instanceof Error ? error.name : "UNKNOWN" }));
+      } finally {
+        hubSyncing = false;
+      }
+    };
+    const raw = Number(process.env.HUB_SSO_SYNC_INTERVAL_SECONDS ?? "15");
+    const hubPollMs = (Number.isFinite(raw) && raw >= 5 && raw <= 55 ? Math.floor(raw) : 15) * 1000;
+    setInterval(() => { void syncHub(); }, hubPollMs);
+    void syncHub();
+  }
   const loadRuntime = options?.runtime ? async () => options.runtime! : defaultRuntime;
   let running = false;
   const tick = async () => {
