@@ -15,7 +15,13 @@
  */
 import type { PackageTreeFile, ResourceCandidate, TransferAttempt, TransferStatus, VerifiedFile } from "./domain.js";
 import { episodeCodeFromFileName } from "./episode-code.js";
-import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./ports.js";
+import type {
+  DriveDownloadLink,
+  SharePreviewFile,
+  SharePreviewListing,
+  StorageExecutor,
+  UnparsedVideoFile,
+} from "./ports.js";
 import {
   isQuarkAuthError,
   QUARK_PROFILE,
@@ -110,6 +116,70 @@ export class QuarkStorageExecutor implements StorageExecutor {
     this.maxWriteScopeDepth = options.maxWriteScopeDepth ?? DEFAULT_MAX_WRITE_SCOPE_DEPTH;
     this.sleepFn =
       options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  }
+
+  /** CN-01 read-only share preview: token + sharepage detail WITHOUT saving anything.
+   *  Dead / denied / unparseable shares return `unavailable` (never throw); auth errors
+   *  still surface so the drive can freeze. Sub-folders are expanded one level, bounded
+   *  by `maxRequests` (hitting the bound marks the listing `partial`). */
+  async previewShare(input: { url: string; password?: string; maxRequests?: number }): Promise<SharePreviewListing> {
+    const parsed = parseCloudFamilyShareUrl(input.url, this.profile);
+    if (!parsed) return { status: "unavailable", files: [], reason: "unparseable_share_url", requests: 0 };
+    const passcode = input.password || parsed.passcode;
+    const maxRequests = Math.max(1, input.maxRequests ?? 4);
+    const files: SharePreviewFile[] = [];
+    let requests = 0;
+    let truncated = false;
+    const sizeOf = (item: QuarkItem): number | undefined => {
+      const n = typeof item.size === "number" ? item.size : Number(item.size);
+      return Number.isFinite(n) && n > 0 ? n : undefined;
+    };
+    try {
+      const stoken = await this.client.getShareToken({ pwd_id: parsed.pwdId, passcode });
+      requests += 1;
+      const root = await this.client.listShareDetail({ pwd_id: parsed.pwdId, stoken, pdirFid: "0" });
+      requests += 1;
+      const folders: Array<{ fid: string; name: string }> = [];
+      for (const item of root) {
+        const name = item.file_name ?? "";
+        if (!name) continue;
+        if (item.dir === true) {
+          const fid = item.fid ?? "";
+          if (fid) folders.push({ fid, name });
+          files.push({ path: name, name, isFolder: true });
+        } else {
+          const sizeBytes = sizeOf(item);
+          files.push({ path: name, name, ...(sizeBytes === undefined ? {} : { sizeBytes }) });
+        }
+      }
+      for (const folder of folders) {
+        if (requests >= maxRequests) {
+          truncated = true;
+          break;
+        }
+        const children = await this.client.listShareDetail({
+          pwd_id: parsed.pwdId,
+          stoken,
+          pdirFid: folder.fid,
+        });
+        requests += 1;
+        for (const item of children) {
+          const name = item.file_name ?? "";
+          if (!name) continue;
+          const path = `${folder.name}/${name}`;
+          if (item.dir === true) {
+            files.push({ path, name, isFolder: true });
+          } else {
+            const sizeBytes = sizeOf(item);
+            files.push({ path, name, ...(sizeBytes === undefined ? {} : { sizeBytes }) });
+          }
+        }
+      }
+      return { status: truncated ? "partial" : "complete", files, requests };
+    } catch (error) {
+      if (isQuarkAuthError(error)) throw error;
+      return { status: "unavailable", files: [], reason: "share_listing_failed", requests };
+    }
   }
 
   async getSpace(): Promise<{ totalBytes: number; usedBytes: number } | null> {

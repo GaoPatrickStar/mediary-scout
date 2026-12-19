@@ -32,6 +32,26 @@ import {
 } from "../episode-code.js";
 import { isBrandStorageAuthError } from "../storage-auth-error.js";
 import { candidateDriveLabel } from "./resource-link.js";
+import type { SharePreviewListing } from "../ports.js";
+import {
+  SharePreviewBudget,
+  SHARE_PREVIEW_BUDGET,
+  buildSelectionEvidence,
+  rankCandidatesByEvidence,
+  summarizeSelectionEvidence,
+  type SelectionEvidence,
+} from "./share-preview.js";
+import {
+  DEFAULT_CANDIDATE_DRIVE_PRIORITY,
+  candidateQualityFromTitle,
+  findPendingQualityUpgrade,
+  landedQualityFromFileNames,
+  rankCandidates,
+  type CandidateQualityView,
+  type CandidateRankOptions,
+  type PendingQualityUpgrade,
+  type VerifiedUpgradeCopy,
+} from "./quality-selection.js";
 
 /** Quality / subtitle / source tokens that PanSou share titles almost never carry,
  *  so appending them collapses recall (实测归零). Case-insensitive; word-ish so
@@ -301,6 +321,17 @@ function stripQualitySubtitleTokens(keyword: string): { keyword: string; strippe
  *
  * This file grows one tool at a time (TDD). First tool: searchResources.
  */
+/** Read-only share listing port (CN-01 preview: 123 / 夸克). Injected by the orchestrator
+ *  from the drive executors' `previewShare`. Absent = title-hint selection only. */
+export interface SharePreviewPort {
+  preview(input: {
+    candidateId: string;
+    url: string;
+    password?: string;
+    maxRequests: number;
+  }): Promise<SharePreviewListing>;
+}
+
 export interface TaskSandboxOptions {
   provider: ResourceProviderV2;
   /** Max distinct PanSou searches per task (the system's search budget). */
@@ -419,6 +450,16 @@ export interface TaskSandboxOptions {
   /** Listings of the staging directory use this maxDepth. A recovery sets
    *  JANITOR_LIST_DEPTH. Absent: the storage default (ordinary runs). */
   stagingListDepth?: number;
+  /** Ordered drive brands for first-intake candidate ranking (e.g. ["123","quark"]).
+   *  Default = DEFAULT_CANDIDATE_DRIVE_PRIORITY (123 first). */
+  drivePriority?: readonly string[];
+  /** Drive brands reachable by this run's storage (single-drive run = [brand];
+   *  multi-drive = every connected drive's brand). Absent = every brand reachable. */
+  availableDrives?: readonly string[];
+  /** Optional READ-ONLY share preview port (CN-01). Absent = title hints only. */
+  sharePreview?: SharePreviewPort;
+  /** Resolve a candidate's share url + passcode for the preview (from the registry). */
+  shareLinkOf?: (candidateId: string) => { url: string; password?: string } | null;
 }
 
 /** What the models see of a memory entry (no persistence identifiers). */
@@ -454,6 +495,10 @@ export interface TransferToolResult {
   /** The TRUE staging contents after a forced reread — the only evidence the
    *  agent should trust about what actually landed. */
   staging: SimTreeFile[];
+  /** Set when the REAL landed file names prove a LOWER quality than the candidate
+   *  title claimed (B1/B2: the title is only a hint; the file is the truth). The agent
+   *  should switch to a backup candidate instead of moving this copy into the library. */
+  qualityWarning?: string;
   /** When the transfer failed with a SYSTEMIC message (quota / auth / VIP), the
    *  agent should STOP — every candidate will fail. Present only on a systemic
    *  block; absent means ordinary failure (iterate to the next candidate). */
@@ -535,6 +580,17 @@ export class TaskSandbox {
   /** Set the moment a video/subtitle transfer is ATTEMPTED (before the provider call,
    *  so a transfer that threw still counts). Read by hasTransferEvidence. */
   private transferAttempted = false;
+  /** Ordered drive brands for first-intake candidate ranking (R3). */
+  private readonly drivePriority: readonly string[];
+  /** Drive brands reachable by this run's storage (undefined = all reachable). */
+  private readonly availableDrives: readonly string[] | undefined;
+  /** CN-01 read-only share preview port + candidate link resolver (absent = no preview). */
+  private readonly sharePreview: SharePreviewPort | undefined;
+  private readonly shareLinkOf: TaskSandboxOptions["shareLinkOf"];
+  /** Per-candidate listing evidence (read-only previews, cached for the run). */
+  private readonly previewEvidence = new Map<string, SelectionEvidence>();
+  /** Design budget for previews: ≤4 shares, ≤8 requests, ≤5s wall clock. */
+  private readonly previewBudget = new SharePreviewBudget();
   private readonly replace: TaskSandboxOptions["replace"];
   private readonly isRejected: TaskSandboxOptions["isRejected"];
   private readonly protectExistingFiles: boolean;
@@ -617,6 +673,10 @@ export class TaskSandbox {
     this.linkOf = options.linkOf;
     this.protectExistingFiles = options.protectExistingFiles === true;
     this.stagingListDepth = options.stagingListDepth;
+    this.drivePriority = options.drivePriority ?? DEFAULT_CANDIDATE_DRIVE_PRIORITY;
+    this.availableDrives = options.availableDrives;
+    this.sharePreview = options.sharePreview;
+    this.shareLinkOf = options.shareLinkOf;
   }
 
   /** A listing. The staging directory of a recovery is walked to the depth the
@@ -1044,6 +1104,16 @@ export class TaskSandbox {
     }
   }
 
+  /** Remember the pre-rename names of the video files a transfer just landed in staging
+   *  so their REAL quality evidence is available before they are moved anywhere (B2). */
+  private rememberLandedFileNames(tree: readonly SimTreeFile[]): void {
+    for (const file of tree) {
+      if (!file.isVideo) continue;
+      if (!this.materializedBy.has(file.id)) continue;
+      this.rememberOriginalName(file.id, file.path);
+    }
+  }
+
   private markKept(fileIds: readonly string[]): void {
     for (const id of fileIds) {
       if (this.materializedBy.has(id) && this.filePlace.get(id) !== "thrown") this.filePlace.set(id, "kept");
@@ -1244,7 +1314,7 @@ export class TaskSandbox {
       // 看到一份「干净」的快照,前一次的存疑提示就凭空消失了。(dedup 只可能命中
       // 健康快照——不健康缓存走下方重搜路径——所以这里没有源健康警告可带。)
       const dedupWarnings = [...tabooWarnings];
-      const cachedView = presentSnapshotForAgent(cachedSnapshot);
+      const cachedView = presentSnapshotForAgent(this.prepareSnapshotForAgent(cachedSnapshot));
       if (cachedView.legend) dedupWarnings.push(cachedView.legend);
       if (cachedView.allDroppedWarning) dedupWarnings.push(cachedView.allDroppedWarning);
       return {
@@ -1355,9 +1425,11 @@ export class TaskSandbox {
       );
     }
 
+    // CN-01: read-only share previews before the agent decides (bounded, best-effort).
+    await this.previewCandidates(snapshot);
     // 内部各表(snapshotByKeyword / observedSnapshots / rawSnapshot)保留原始快照;
-    // 只有交给 agent 的这一份带 ⚠ 标记且不含原始分数。
-    const view = presentSnapshotForAgent(snapshot);
+    // 只有交给 agent 的这一份带 ⚠ 标记、画质证据字段与确定性排序(R1/R3),且不含原始分数。
+    const view = presentSnapshotForAgent(this.prepareSnapshotForAgent(snapshot));
     if (view.legend) searchWarnings.push(view.legend);
     if (view.allDroppedWarning) searchWarnings.push(view.allDroppedWarning);
 
@@ -1462,7 +1534,7 @@ export class TaskSandbox {
     }
     if (this.isCoverageMet()) {
       throw new Error(
-        `SANDBOX_COVERAGE_ALREADY_MET: every needed item (${this.need.join(",")}) is obtained; no further transfers`,
+        `SANDBOX_COVERAGE_ALREADY_MET: 本次需要的集数(${this.need.join(",")})已全部 markObtained 收尾，不再接受新的转存。首次入库的画质排序只在收尾前的同一次 run 内生效，入库后不会自动升级画质；确实要换源请走用户换源流程。`,
       );
     }
     let snapshot = this.observedSnapshots.get(input.snapshotId);
@@ -1514,6 +1586,7 @@ export class TaskSandbox {
     if (attempt.materializedFileIds.length > 0) this.keepLink(input.candidateId);
     else this.releaseLink(input.candidateId);
     const staging = await this.listTreeOf(this.stagingDirectoryId);
+    this.rememberLandedFileNames(staging);
     // A systemic block ONLY when nothing actually landed — a provider can mark an
     // attempt failed yet materialize files (e.g. quark); the truth is the landing
     // point (staging / materializedFileIds), not the status flag.
@@ -1522,7 +1595,23 @@ export class TaskSandbox {
       attempt.status === "failed" && nothingLanded && isSystemicTransferBlockMessage(attempt.providerMessage)
         ? { reason: attempt.providerMessage!.trim() }
         : undefined;
-    return { attempt, staging, ...(systemicBlock ? { systemicBlock } : {}) };
+    // B1/B2: a title is only a hint. When the REAL landed file names prove a lower
+    // quality than the title claimed, tell the agent to use a backup candidate instead.
+    const titleHint = candidateQualityFromTitle(candidate.title);
+    const landedNames = attempt.materializedFileIds
+      .map((id) => staging.find((file) => file.id === id)?.path.split("/").pop())
+      .filter((name): name is string => Boolean(name));
+    const landedQuality = landedQualityFromFileNames(landedNames);
+    const qualityWarning =
+      titleHint.hint > 0 && landedQuality.confirmed && landedQuality.hint < titleHint.hint
+        ? `标题提示画质「${titleHint.label ?? "未知"}」，实际落盘文件名是「${landedQuality.label ?? "未知"}」— 以真实文件为准；若明显不符，不要把它 moveToSeason 进库，改用备用候选（deleteFiles 删掉暂存文件即可）。`
+        : undefined;
+    return {
+      attempt,
+      staging,
+      ...(systemicBlock ? { systemicBlock } : {}),
+      ...(qualityWarning ? { qualityWarning } : {}),
+    };
   }
 
   /** MOVIE-ONLY: transfer an AGENT-ORDERED list of candidates the agent judged to
@@ -1554,7 +1643,7 @@ export class TaskSandbox {
     }
     if (this.isCoverageMet()) {
       throw new Error(
-        `SANDBOX_COVERAGE_ALREADY_MET: every needed item (${this.need.join(",")}) is obtained; no further transfers`,
+        `SANDBOX_COVERAGE_ALREADY_MET: 本次需要的集数(${this.need.join(",")})已全部 markObtained 收尾，不再接受新的转存。首次入库的画质排序只在收尾前的同一次 run 内生效，入库后不会自动升级画质；确实要换源请走用户换源流程。`,
       );
     }
     if (input.candidateIds.length === 0) {
@@ -1646,6 +1735,7 @@ export class TaskSandbox {
       }
     }
     const landed = await this.listTreeOf(this.stagingDirectoryId);
+    this.rememberLandedFileNames(landed);
     return { landed, transferredCandidateId, attempts, ...(systemicBlock ? { systemicBlock } : {}) };
   }
 
@@ -1781,12 +1871,16 @@ export class TaskSandbox {
     if (!directoryId) {
       throw new Error(`SANDBOX: no ${input.directory} handle configured`);
     }
-    const present = new Set(
-      (await this.listTreeOf(directoryId)).map((file) => file.id),
-    );
+    const directoryTree = await this.listTreeOf(directoryId);
+    const present = new Set(directoryTree.map((file) => file.id));
     const outOfScope = input.fileIds.filter((fileId) => !present.has(fileId));
     if (outOfScope.length > 0) {
       throw new Error(`SANDBOX_FILES_NOT_IN_${input.directory.toUpperCase()}: ${outOfScope.join(",")}`);
+    }
+    // R4: the old copy of an episode stays until a higher-quality candidate recalled
+    // this run lands and is verified (replace runs keep their own protection).
+    if (input.directory === "season") {
+      await this.assertNotDeletingUpgradeOldCopy(input.fileIds, directoryTree);
     }
     const { deleted } = await this.storage.deleteFiles({ directoryId, fileIds: input.fileIds });
     this.markThrown(deleted);
@@ -1835,6 +1929,10 @@ export class TaskSandbox {
    *  mark still neither counts toward coverage nor leaves the sandbox in finish()
    *  until reportReplacement records the episode replaced (see countsAsObtained). */
   async markObtained(input: { codes: string[]; subtitleFallback?: boolean }): Promise<{ confirmed: string[] }> {
+    // R4: a low-evidence copy that already landed must not close the run while a
+    // higher-evidence candidate recalled THIS run is still untried. Replace runs skip
+    // this gate (their own reportReplacement protocol protects the old copy).
+    await this.assertNoPendingQualityUpgrade(input.codes);
     if (this.replace && this.succeededCandidates.size === 0) {
       const guarded = this.replaceGuardedEpisodes();
       const early = input.codes.filter((code) => guarded.has(code));
@@ -2238,6 +2336,278 @@ export class TaskSandbox {
       if (hit) return hit;
     }
     return undefined;
+  }
+
+  // ── First-intake quality ranking + upgrade gate (change note v1.0, R1–R4) ──
+
+  /** Ranking options for the agent-facing candidate view (R3). */
+  private candidateRankOptions(): CandidateRankOptions {
+    return {
+      need: this.need,
+      drivePriority: this.drivePriority,
+      ...(this.availableDrives === undefined ? {} : { availableDrives: this.availableDrives }),
+    };
+  }
+
+  /** Annotate every candidate with its title quality HINT (and listing evidence when a
+   *  preview ran) and sort the list deterministically (CN-01 / R1/R3). Internal snapshots
+   *  stay raw; only the view the agent reads is annotated + ordered. Never drops a
+   *  candidate. A title hint is never "confirmed" evidence (B1) — real landed file names
+   *  are; a listing preview is real file info (filename-derived). */
+  private prepareSnapshotForAgent(snapshot: ResourceSnapshotV2): ResourceSnapshotV2 {
+    const annotated = snapshot.candidates.map((candidate) => {
+      const quality = candidateQualityFromTitle(candidate.title);
+      const evidence = this.previewEvidence.get(candidate.id);
+      return {
+        ...candidate,
+        qualityEvidence: quality.encoded,
+        qualityLabel: quality.label,
+        qualityConfirmed: quality.confirmed,
+        ...(evidence ? { selection: summarizeSelectionEvidence(evidence, this.need) } : {}),
+      };
+    });
+    const ranked =
+      this.previewEvidence.size > 0
+        ? rankCandidatesByEvidence(annotated, {
+            need: this.need,
+            evidenceByCandidate: this.previewEvidence,
+            drivePriority: this.drivePriority,
+            ...(this.availableDrives === undefined ? {} : { availableDrives: this.availableDrives }),
+          })
+        : rankCandidates(annotated, this.candidateRankOptions());
+    return { ...snapshot, candidates: ranked };
+  }
+
+  /** CN-01 P2: race ONE preview call against the remaining preview budget (5s wall clock).
+   *  Brand clients use a 20s HTTP timeout, so a hung listing call would otherwise drag
+   *  `searchResources` far past the budget — here it resolves as `unavailable` the moment
+   *  the deadline hits (the orphaned read-only request is simply ignored). */
+  private async previewWithDeadline(
+    candidate: ResourceSnapshotV2["candidates"][number],
+    link: { url: string; password?: string },
+  ): Promise<SharePreviewListing> {
+    const budgetMs = this.previewBudget.remainingMs();
+    if (budgetMs <= 0) {
+      return { status: "unavailable", files: [], reason: "preview_timeout", requests: 0 };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<SharePreviewListing>((resolve) => {
+      timer = setTimeout(
+        () => resolve({ status: "unavailable", files: [], reason: "preview_timeout", requests: 0 }),
+        budgetMs,
+      );
+      (timer as { unref?: () => void }).unref?.();
+    });
+    try {
+      return await Promise.race([
+        this.sharePreview!.preview({
+          candidateId: candidate.id,
+          url: link.url,
+          ...(link.password === undefined ? {} : { password: link.password }),
+          maxRequests: this.previewBudget.remainingRequests(),
+        }),
+        timeout,
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** CN-01: read-only share previews BEFORE the agent decides. Bounded by the design
+   *  budget (≤4 shares, ≤8 directory requests, ≤5s wall clock, concurrency 2), round-
+   *  robin across drives so one brand cannot fill the slots, cached per candidate.
+   *  Best-effort: any failure / timeout / missing link records "unavailable" evidence and
+   *  leaves the normal flow untouched. */
+  private async previewCandidates(snapshot: ResourceSnapshotV2): Promise<void> {
+    if (!this.sharePreview || !this.shareLinkOf) return;
+    if (snapshot.candidates.length === 0) return;
+    const ranked = rankCandidates(snapshot.candidates, this.candidateRankOptions());
+    const byBrand = new Map<string, Array<ResourceSnapshotV2["candidates"][number]>>();
+    for (const candidate of ranked) {
+      const brand = candidate.drive ?? candidate.driveLabel ?? "";
+      const bucket = byBrand.get(brand) ?? [];
+      bucket.push(candidate);
+      byBrand.set(brand, bucket);
+    }
+    const picked: Array<ResourceSnapshotV2["candidates"][number]> = [];
+    for (let depth = 0; picked.length < SHARE_PREVIEW_BUDGET.maxShares; depth += 1) {
+      let added = false;
+      for (const bucket of byBrand.values()) {
+        const candidate = bucket[depth];
+        if (!candidate) continue;
+        picked.push(candidate);
+        added = true;
+        if (picked.length >= SHARE_PREVIEW_BUDGET.maxShares) break;
+      }
+      if (!added) break;
+    }
+    const todo = picked.filter((candidate) => !this.previewEvidence.has(candidate.id));
+    if (todo.length === 0) return;
+    const workers = Array.from(
+      { length: Math.min(SHARE_PREVIEW_BUDGET.maxConcurrency, todo.length) },
+      async () => {
+        for (;;) {
+          const candidate = todo.shift();
+          if (!candidate) return;
+          if (!this.previewBudget.canStartShare()) return;
+          const link = this.shareLinkOf!(candidate.id);
+          if (!link) {
+            this.previewEvidence.set(
+              candidate.id,
+              buildSelectionEvidence({ candidateId: candidate.id, listing: null, need: this.need }),
+            );
+            continue;
+          }
+          this.previewBudget.recordShare();
+          let listing: SharePreviewListing;
+          try {
+            listing = await this.previewWithDeadline(candidate, link);
+          } catch {
+            listing = { status: "unavailable", files: [], reason: "preview_failed", requests: 0 };
+          }
+          this.previewBudget.recordRequests(listing.requests);
+          this.previewEvidence.set(
+            candidate.id,
+            buildSelectionEvidence({
+              candidateId: candidate.id,
+              ...(candidate.drive === undefined ? {} : { drive: candidate.drive }),
+              listing,
+              need: this.need,
+            }),
+          );
+        }
+      },
+    );
+    await Promise.all(workers);
+  }
+
+  /** Whether a landed file name names the given episode code (season-aware). */
+  private fileNameNamesCode(name: string, code: string): boolean {
+    if (code === "MOVIE") return true;
+    const m = /^S(\d{1,3})E(\d{1,4})$/i.exec(code.trim());
+    if (!m) return false;
+    const parsed = seasonEpisodeCodeFromFileName(name, Number(m[1]));
+    return parsed !== null && parsed.toUpperCase() === code.toUpperCase();
+  }
+
+  /** Whether a succeeded candidate is SETTLED — it can no longer be a pending upgrade.
+   *  Settled = its files reached the library (kept), OR nothing of it is still in play
+   *  (every materialized file was deleted/discarded, or it materialized nothing). A
+   *  candidate whose files are all thrown must stop blocking markObtained, otherwise
+   *  the run deadlocks: re-transferring it is refused as SANDBOX_SAME_LINK (P2'). */
+  private candidateSettled(candidateId: string): boolean {
+    let anyLive = false;
+    for (const [fileId, owner] of this.materializedBy) {
+      if (owner !== candidateId) continue;
+      const place = this.filePlace.get(fileId);
+      if (place === "kept") return true;
+      if (place !== "thrown") anyLive = true; // still in staging / never placed
+    }
+    return !anyLive;
+  }
+
+  /** Quality evidence of the copy THIS RUN has IN THE LIBRARY for one episode code.
+   *  ONLY real landed file names count (B2) — never the candidate title. Only files
+   *  already moved into the target directory count (a staged copy replaced nothing).
+   *  Unknown when the file names prove nothing. */
+  private landedQualityForCode(code: string): CandidateQualityView {
+    const names: string[] = [];
+    for (const [fileId, candidateId] of this.materializedBy) {
+      if (!this.succeededCandidates.has(candidateId)) continue;
+      if (this.filePlace.get(fileId) !== "kept") continue;
+      const name = this.originalFileNames.get(fileId);
+      if (!name || !this.fileNameNamesCode(name, code)) continue;
+      names.push(name);
+    }
+    return landedQualityFromFileNames(names);
+  }
+
+  /** Real-file-name quality of the files a candidate landed THIS RUN that are STILL IN
+   *  STAGING and that name this episode (B1/B2: only the actual file names count — the
+   *  candidate title is a hint and never proof). */
+  private stagedVerifiedQualityForCode(candidateId: string, code: string): CandidateQualityView {
+    const names: string[] = [];
+    for (const [fileId, owner] of this.materializedBy) {
+      if (owner !== candidateId) continue;
+      if (this.filePlace.get(fileId) !== "staging") continue;
+      const name = this.originalFileNames.get(fileId);
+      if (!name || !this.fileNameNamesCode(name, code)) continue;
+      names.push(name);
+    }
+    return landedQualityFromFileNames(names);
+  }
+
+  /** A copy that ALREADY LANDED this run (real file names, still in staging) and
+   *  provably beats the copy in the library for `code`. A title claim never triggers
+   *  this (B1); unknown coverage never blocks (B3); a partial pack never blocks (P1). */
+  private async pendingHigherQualityUpgrade(
+    code: string,
+  ): Promise<PendingQualityUpgrade<ResourceSnapshotV2["candidates"][number]> | null> {
+    if (this.replace) return null;
+    const landed = this.landedQualityForCode(code);
+    if (!landed.confirmed || !landed.encoded) return null;
+    const verifiedCandidates: Array<VerifiedUpgradeCopy<ResourceSnapshotV2["candidates"][number]>> = [];
+    for (const candidateId of this.succeededCandidates) {
+      if (this.candidateSettled(candidateId)) continue; // moved into the library or discarded
+      const candidate = this.findObservedCandidate(candidateId);
+      if (!candidate) continue;
+      if (this.isRejected) {
+        let rejected = false;
+        try {
+          rejected = await this.isRejected({ id: candidate.id, title: candidate.title });
+        } catch {
+          rejected = false;
+        }
+        if (rejected) continue;
+      }
+      const quality = this.stagedVerifiedQualityForCode(candidateId, code);
+      if (!quality.confirmed || !quality.encoded) continue;
+      verifiedCandidates.push({ candidate, quality });
+    }
+    if (verifiedCandidates.length === 0) return null;
+    return findPendingQualityUpgrade({ verifiedCandidates, code, need: this.need, landed });
+  }
+
+  /** R4 gate: refuse to mark episodes whose landed copy is provably beaten by a
+   *  candidate already recalled this run and not yet tried. */
+  private async assertNoPendingQualityUpgrade(codes: readonly string[]): Promise<void> {
+    const pending: Array<{ code: string; upgrade: PendingQualityUpgrade<ResourceSnapshotV2["candidates"][number]> }> = [];
+    for (const code of codes) {
+      const upgrade = await this.pendingHigherQualityUpgrade(code);
+      if (upgrade) pending.push({ code, upgrade });
+    }
+    if (pending.length === 0) return;
+    const lines = pending.map(({ code, upgrade }) => {
+      const landedLabel = upgrade.landed.label ?? "画质未知";
+      const candidateLabel = upgrade.quality.label ?? "证据画质更高";
+      return `${code} 库里是「${landedLabel}」，本次已转存到暂存区的 [${upgrade.candidate.id}] ${upgrade.candidate.title} 真实文件是「${candidateLabel}」`;
+    });
+    throw new Error(
+      `SANDBOX_QUALITY_UPGRADE_PENDING: ${lines.join("；")} — 暂存区里已有真实文件名证明画质更高的副本，但它还没入库：先 inspectStaging 核对真实文件名，确认无误后 moveToSeason 进季目录；新副本入库后再 deleteFiles 删旧副本，然后 markObtained。若该副本不是同一部作品/不是同一集，直接 deleteFiles 删掉它的暂存文件即可放行。`,
+    );
+  }
+
+  /** R4 gate: an episode's old copy may not be deleted while a higher-quality candidate
+   *  already recalled this run has not landed and been verified. */
+  private async assertNotDeletingUpgradeOldCopy(
+    fileIds: readonly string[],
+    tree: readonly SimTreeFile[],
+  ): Promise<void> {
+    if (this.replace) return;
+    const byId = new Map(tree.map((file) => [file.id, file]));
+    for (const fileId of fileIds) {
+      const file = byId.get(fileId);
+      if (!file || !file.isVideo) continue;
+      const name = this.originalFileNames.get(fileId) ?? file.path.split("/").pop() ?? file.path;
+      for (const code of this.need) {
+        if (!this.fileNameNamesCode(name, code)) continue;
+        const upgrade = await this.pendingHigherQualityUpgrade(code);
+        if (!upgrade) continue;
+        throw new Error(
+          `SANDBOX_QUALITY_OLD_COPY_PROTECTED: ${fileId} 是 ${code} 的旧副本（${upgrade.landed.label ?? "画质未知"}），本次已召回更高画质的 [${upgrade.candidate.id}] ${upgrade.candidate.title}（${upgrade.quality.label ?? "证据画质更高"}） — 旧副本在新副本验证通过前不得删；先转存新候选、核对落盘证据并 moveToSeason，再删它`,
+        );
+      }
+    }
   }
 
   /** Reject the current file(s) of the episodes the user complained about. One group
@@ -2757,6 +3127,8 @@ export class TaskSandbox {
 
     // Store for viewResourceSnapshot
     this.rawSnapshot = snapshot;
+    // CN-01: read-only share previews before the agent reads the live document.
+    await this.previewCandidates(snapshot);
   }
 
   /** Read-only tool: view the pre-warmed raw snapshot as a structured document.
@@ -2775,9 +3147,10 @@ export class TaskSandbox {
     // or a drop-band row the containment floor kept because its title contains the
     // target's name. Kept and flagged so the agent looks twice.
     // Same presenter as searchResources: one story, two read paths.
-    const visibleIndicesList = selectRawSnapshotVisibleIndices(this.rawSnapshot.candidates);
+    const prepared = this.prepareSnapshotForAgent(this.rawSnapshot);
+    const visibleIndicesList = selectRawSnapshotVisibleIndices(prepared.candidates);
     const visibleIndicesSet = new Set(visibleIndicesList);
-    const view = presentSnapshotForAgent(this.rawSnapshot, visibleIndicesSet);
+    const view = presentSnapshotForAgent(prepared, visibleIndicesSet);
     const snapshotId = view.snapshot.id;
     const candidates = view.snapshot.candidates;
     const total = candidates.length;
@@ -2803,7 +3176,18 @@ export class TaskSandbox {
       const driveSuffix = labelText ? ` · ${labelText}` : "";
       const posted = candidate.postedAt ? ` · 发布 ${candidate.postedAt}` : "";
       const history = candidate.linkHistory ? ` · ${candidate.linkHistory}` : "";
-      document += `[${candidate.id}] ${candidate.title}${driveSuffix}${posted}${history}\n`;
+      // R1/B1: a row shows the TITLE HINT only, explicitly marked unverified; no hint
+      // is marked unknown — never "low".
+      const qualitySuffix = candidate.qualityLabel
+        ? ` · 画质 ${candidate.qualityLabel}（标题，未验证）`
+        : " · 画质未知";
+      // CN-01: when a read-only listing preview ran, show what the real file list says.
+      const selectionSuffix = candidate.selection
+        ? candidate.selection.listingStatus === "unavailable"
+          ? " · 清单不可用"
+          : ` · 清单 ${candidate.selection.episodesCovered}/${candidate.selection.needCount}集${candidate.selection.mkvRatio === 1 ? " MKV" : ""}`
+        : "";
+      document += `[${candidate.id}] ${candidate.title}${qualitySuffix}${selectionSuffix}${driveSuffix}${posted}${history}\n`;
     }
 
     if (remaining > 0) {

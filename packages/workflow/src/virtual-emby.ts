@@ -53,6 +53,14 @@ import {
 } from "./tmdb-enrichment.js";
 import { countUnindexedSeasonsFromLoadedData } from "./virtual-emby-backfill.js";
 import {
+  VARIETY_EXTRAS_SEASONS_SETTING_KEY,
+  buildVarietyExtrasIndex,
+  parseVarietySeasonKeys,
+  varietySeasonKey,
+  type VarietyExtraEntry,
+  type VarietyExtraFile,
+} from "./acquisition-v2/variety-extras.js";
+import {
   LOCAL_SUBTITLE_FILE_ID_PREFIX,
   discoverCopyDirectoryMetadata,
   getSubtitleFormatSpec,
@@ -270,6 +278,17 @@ export type EmbyItemRef =
   | { kind: "series"; mediaType: "tv" | "anime"; tmdbId: number }
   | { kind: "season"; mediaType: "tv" | "anime"; tmdbId: number; seasonNumber: number }
   | { kind: "episode"; mediaType: "tv" | "anime"; tmdbId: number; seasonNumber: number; episodeNumber: number }
+  | {
+      /** Variety extra (加更 / 花絮特辑 / 先导片 …) with no TMDB episode number. The
+       *  `displayNumber` is a display-only ordering number (>= 1000, never an official
+       *  episode number) used for sorting and per-item playback progress. */
+      kind: "variety_extra";
+      mediaType: "tv" | "anime";
+      tmdbId: number;
+      seasonNumber: number;
+      displayNumber: number;
+      opaqueId: string;
+    }
   | { kind: "person"; personId: number };
 
 export function buildEmbyItemId(ref: EmbyItemRef): string {
@@ -284,6 +303,8 @@ export function buildEmbyItemId(ref: EmbyItemRef): string {
       return `sea_${ref.mediaType === "anime" ? "an" : "tv"}_${ref.tmdbId}_${ref.seasonNumber}`;
     case "episode":
       return `ep_${ref.mediaType === "anime" ? "an" : "tv"}_${ref.tmdbId}_${ref.seasonNumber}_${ref.episodeNumber}`;
+    case "variety_extra":
+      return `vx_${ref.mediaType === "anime" ? "an" : "tv"}_${ref.tmdbId}_${ref.seasonNumber}_${ref.displayNumber}_${ref.opaqueId}`;
     case "person":
       return `person_${ref.personId}`;
   }
@@ -322,6 +343,18 @@ export function parseEmbyItemId(id: string): EmbyItemRef | null {
       tmdbId: Number(ep[2]),
       seasonNumber: Number(ep[3]),
       episodeNumber: Number(ep[4]),
+    };
+  }
+
+  const extra = /^vx_(tv|an)_(\d+)_(\d+)_(\d+)_(vx_[0-9a-f]{16})$/.exec(trimmed);
+  if (extra) {
+    return {
+      kind: "variety_extra",
+      mediaType: extra[1] === "an" ? "anime" : "tv",
+      tmdbId: Number(extra[2]),
+      seasonNumber: Number(extra[3]),
+      displayNumber: Number(extra[4]),
+      opaqueId: extra[5]!,
     };
   }
 
@@ -474,6 +507,9 @@ interface PlayableCopy {
 
 interface CatalogEpisode {
   id: string;
+  /** Variety extra entry (加更/花絮/先导片): no TMDB episode number, not counted as an
+   *  official episode, excluded from NextUp. */
+  isVarietyExtra?: boolean;
   tmdbId: number;
   mediaType: "tv" | "anime";
   seriesId: string;
@@ -938,18 +974,136 @@ function sortPlayableCopies(
 
 // ── Catalog Builder ──────────────────────────────────────────────────────────
 
+/** Account setting: JSON array of season keys (e.g. `["tmdb_tv_231620_s4"]`) that expose
+ *  variety extras (加更 / 还有加更 / 花絮特辑 / 先导片) as independent playable items inside
+ *  the season. Default OFF — every other season keeps the original list and need logic. */
+// (shared constant lives in acquisition-v2/variety-extras.ts)
+
+/** Display label for an extra ("加更｜第05期" …). Display only — never a TMDB code. */
+function varietyExtraDisplayLabel(entry: VarietyExtraEntry): string {
+  const issue = entry.issue === null ? "" : `第${String(entry.issue).padStart(2, "0")}期`;
+  switch (entry.kind) {
+    case "trailer":
+      return `先导片｜${entry.part ?? ""}`;
+    case "bonus":
+      return `加更｜${issue}`;
+    case "extra_bonus":
+      return `还有加更｜${issue}`;
+    case "bts":
+      return `花絮特辑｜${issue}`;
+    case "special":
+      return issue ? `特别加更｜${issue}` : "特别加更";
+  }
+}
+
+/** Display-only ordering number (>= 1000). Stable per (issue, kind, part), never an
+ *  official episode number, and doubles as the playback-progress key for that extra. */
+function varietyExtraDisplayNumber(entry: VarietyExtraEntry): number {
+  const issue = entry.issue ?? 0;
+  const offset =
+    entry.kind === "trailer"
+      ? entry.part === "下"
+        ? 2
+        : 1
+      : entry.kind === "bonus"
+        ? 1
+        : entry.kind === "extra_bonus"
+          ? 2
+          : entry.kind === "bts"
+            ? 3
+            : 4;
+  return 1000 + issue * 10 + offset;
+}
+
+interface ResolvedVarietyExtra {
+  entry: VarietyExtraEntry;
+  displayNumber: number;
+  storage: ConnectedStorage;
+  directoryId: string;
+  trackedSeasonId: string;
+  sizeBytes: number | null;
+  recordedAt: string;
+}
+
+/** Read one season's drive directories and turn unmapped variety extras into stable
+ *  entries (opaque ids from the pure index; no DB writes, no TMDB code invented). */
+async function loadResolvedVarietyExtras(input: {
+  seasonKey: string;
+  seasonStates: readonly TrackedSeasonState[];
+  storagesById: ReadonlyMap<string, ConnectedStorage>;
+  excludeFileIds: ReadonlySet<string>;
+  officialTitles: readonly { episodeNumber: number; name?: string | null; code: string }[];
+  listDirectoryTree: NonNullable<VirtualEmbyContext["listDirectoryTree"]>;
+}): Promise<ResolvedVarietyExtra[]> {
+  const byId = new Map<string, ResolvedVarietyExtra>();
+  for (const state of input.seasonStates) {
+    const storage = state.connectedStorageId ? input.storagesById.get(state.connectedStorageId) : undefined;
+    const directoryId = state.season.storageDirectoryId;
+    if (!storage || !directoryId) continue;
+    let tree = await input.listDirectoryTree({ storage, directoryId, maxDepth: 1, cacheOnly: true }).catch(() => null);
+    if (!tree || tree.length === 0) {
+      tree = await input.listDirectoryTree({ storage, directoryId, maxDepth: 1 }).catch(() => null);
+    }
+    if (!tree || tree.length === 0) continue;
+    const files: VarietyExtraFile[] = [];
+    const sizeById = new Map<string, number | null>();
+    for (const node of tree) {
+      if (!node.providerFileId) continue;
+      const name = node.path.split("/").filter(Boolean).pop() ?? node.path;
+      files.push({ storageId: storage.id, fileId: node.providerFileId, name });
+      sizeById.set(node.providerFileId, Number.isFinite(node.sizeBytes) ? node.sizeBytes : null);
+    }
+    const entries = buildVarietyExtrasIndex({
+      seasonKey: input.seasonKey,
+      files,
+      excludeFileIds: input.excludeFileIds,
+      officialTitles: input.officialTitles,
+    });
+    for (const entry of entries) {
+      if (byId.has(entry.opaqueId)) continue;
+      byId.set(entry.opaqueId, {
+        entry,
+        displayNumber: varietyExtraDisplayNumber(entry),
+        storage,
+        directoryId,
+        trackedSeasonId: state.season.id,
+        sizeBytes: sizeById.get(entry.sourceRef.fileId) ?? null,
+        recordedAt: storage.createdAt,
+      });
+    }
+  }
+  // Deterministic order; bump any display-number collision (e.g. two 特别加更) upwards.
+  const sorted = [...byId.values()].sort((a, b) => {
+    if (a.displayNumber !== b.displayNumber) return a.displayNumber - b.displayNumber;
+    return a.entry.opaqueId.localeCompare(b.entry.opaqueId);
+  });
+  const used = new Set<number>();
+  for (const item of sorted) {
+    while (used.has(item.displayNumber)) item.displayNumber += 1;
+    used.add(item.displayNumber);
+  }
+  return sorted;
+}
+
 export async function loadAccountCatalog(
   repo: WorkflowRepository,
   accountId: string,
-  options?: { allowProxyStreams?: boolean },
+  options?: {
+    allowProxyStreams?: boolean;
+    /** Cached directory lister used ONLY for variety extras of the seasons enabled in the
+     *  `virtual_emby_variety_extras_seasons` setting. Absent → no extras are listed. */
+    listDirectoryTree?: VirtualEmbyContext["listDirectoryTree"];
+  },
 ): Promise<AccountCatalog> {
   const allowProxyStreams = options?.allowProxyStreams ?? true;
-  const [trackedStates, storages, driveOrderRaw, progressRows] = await Promise.all([
+  const [trackedStates, storages, driveOrderRaw, progressRows, varietyExtrasRaw] = await Promise.all([
     repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
     repo.listConnectedStorages(accountId),
     repo.getAccountSetting(accountId, DRIVE_ORDER_SETTING_KEY),
     repo.listPlaybackProgress ? repo.listPlaybackProgress(accountId) : Promise.resolve([]),
+    repo.getAccountSetting(accountId, VARIETY_EXTRAS_SEASONS_SETTING_KEY).catch(() => null),
   ]);
+  const varietyExtrasSwitch = new Set(parseVarietySeasonKeys(varietyExtrasRaw));
 
   let driveOrder: string[] = [];
   if (driveOrderRaw) {
@@ -1239,6 +1393,108 @@ export async function loadAccountCatalog(
         episodeById.set(epId, episode);
       }
 
+      // Variety extras (per-season switch): 加更 / 还有加更 / 花絮特辑 / 先导片 become
+      // independent playable items inside the season, with a display-only ordering number
+      // (>= 1000) and never a TMDB episode number.
+      const seasonSwitchKey = varietySeasonKey(mediaType, title.tmdbId, seasonNumber);
+      if (varietyExtrasSwitch.has(seasonSwitchKey) && options?.listDirectoryTree) {
+        const excludeFileIds = new Set<string>();
+        for (const st of seasonStates) {
+          for (const ep of st.episodes) {
+            for (const id of ep.verifiedFileIds) excludeFileIds.add(id);
+          }
+        }
+        for (const [key, copies] of copiesBySeasonEp) {
+          const sep = key.indexOf("::");
+          if (sep < 0 || !seasonIdSet.has(key.slice(0, sep))) continue;
+          for (const c of copies) {
+            for (const id of c.fileIds) excludeFileIds.add(id);
+          }
+        }
+        const officialTitles = (seasonEnrichment?.episodes ?? []).map((ep) => ({
+          episodeNumber: ep.episodeNumber,
+          name: ep.name ?? null,
+          code: `S${String(seasonNumber).padStart(2, "0")}E${String(ep.episodeNumber).padStart(2, "0")}`,
+        }));
+        const extras = await loadResolvedVarietyExtras({
+          seasonKey: seasonSwitchKey,
+          seasonStates,
+          storagesById,
+          excludeFileIds,
+          officialTitles,
+          listDirectoryTree: options.listDirectoryTree,
+        });
+        for (const extra of extras) {
+          const extraCopy: PlayableCopy = {
+            storage: extra.storage,
+            trackedSeasonId: extra.trackedSeasonId,
+            episodeCode: `EXTRA#${extra.entry.opaqueId}`,
+            fileId: extra.entry.sourceRef.fileId,
+            directoryId: extra.directoryId,
+            sizeBytes: extra.sizeBytes,
+            quality: null,
+            recordedAt: extra.recordedAt,
+          };
+          // TMDB now names this exact extra as an official episode (unique match): reuse the
+          // same file inside that episode and show it ONCE — no duplicate entry.
+          const matched = extra.entry.matchedCode
+            ? episodes.find((ep) => ep.episodeCode === extra.entry.matchedCode)
+            : undefined;
+          if (matched) {
+            const dup = matched.copies.some(
+              (c) => c.storage.id === extraCopy.storage.id && c.fileId === extraCopy.fileId,
+            );
+            if (!dup) matched.copies.push({ ...extraCopy, episodeCode: matched.episodeCode });
+            continue;
+          }
+          const epId = buildEmbyItemId({
+            kind: "variety_extra",
+            mediaType,
+            tmdbId: title.tmdbId,
+            seasonNumber,
+            displayNumber: extra.displayNumber,
+            opaqueId: extra.entry.opaqueId,
+          });
+          const syntheticCode = `EXTRA#${extra.entry.opaqueId}`;
+          const episode: CatalogEpisode = {
+            id: epId,
+            isVarietyExtra: true,
+            tmdbId: title.tmdbId,
+            mediaType,
+            seriesId,
+            seriesName: title.title,
+            seasonId,
+            seasonNumber,
+            episodeNumber: extra.displayNumber,
+            episodeCode: syntheticCode,
+            name: varietyExtraDisplayLabel(extra.entry),
+            overview: null,
+            airDate: null,
+            runtimeMinutes: null,
+            stillPath: null,
+            communityRating: null,
+            posterPath: title.posterPath ?? null,
+            backdropPath: title.backdropPath ?? null,
+            copies: [
+              {
+                storage: extra.storage,
+                trackedSeasonId: extra.trackedSeasonId,
+                episodeCode: syntheticCode,
+                fileId: extra.entry.sourceRef.fileId,
+                directoryId: extra.directoryId,
+                sizeBytes: extra.sizeBytes,
+                quality: null,
+                recordedAt: extra.recordedAt,
+              },
+            ],
+            recordedAt: extra.recordedAt,
+            progress: progressMap.get(`${mediaType}::${title.tmdbId}::${seasonNumber}::${extra.displayNumber}`) ?? null,
+          };
+          episodes.push(episode);
+          episodeById.set(epId, episode);
+        }
+      }
+
       if (episodes.length === 0) continue;
       const seasonRecordedAt = episodes.reduce((max, e) => (e.recordedAt > max ? e.recordedAt : max), "");
       const season: CatalogSeason = {
@@ -1433,12 +1689,93 @@ export async function loadVirtualEmbySettingsSummary(
  *  Keeps all connected drives (including proxy-only Quark/UC) so `handleVideoStream` can
  *  distinguish "item missing (404)" from "item exists only on proxy-only drive during remote
  *  access (403)" without calling the proxy drive's API. */
+/** Stream-path resolver for a variety extra item: recompute that season's extras index
+ *  (opaque ids are deterministic) and return the single copy for the requested item. */
+async function loadVarietyExtraPlayableCopies(
+  repo: WorkflowRepository,
+  accountId: string,
+  ref: Extract<EmbyItemRef, { kind: "variety_extra" }>,
+  listDirectoryTree?: VirtualEmbyContext["listDirectoryTree"],
+): Promise<PlayableCopy[]> {
+  if (!listDirectoryTree) return [];
+  const [states, storages] = await Promise.all([
+    repo.listTrackedSeasonStates({ accountId, connectedStorageId: null }),
+    repo.listConnectedStorages(accountId),
+  ]);
+  const wantedType = ref.mediaType === "anime" ? "anime" : "tv";
+  const seasonStates = states.filter(
+    (st) =>
+      st.title.tmdbId === ref.tmdbId &&
+      st.title.type === wantedType &&
+      st.season.seasonNumber === ref.seasonNumber,
+  );
+  if (seasonStates.length === 0) return [];
+  const seasonIds = [...new Set(seasonStates.map((st) => st.season.id))];
+  const rawCopies =
+    repo.listEpisodeCopiesForSeasons
+      ? await repo.listEpisodeCopiesForSeasons(seasonIds)
+      : repo.listEpisodeCopies
+        ? (await Promise.all(seasonIds.map((id) => repo.listEpisodeCopies!(id)))).flat()
+        : [];
+  const seasonIdSet = new Set(seasonIds);
+  const excludeFileIds = new Set<string>();
+  for (const st of seasonStates) {
+    for (const ep of st.episodes) {
+      for (const id of ep.verifiedFileIds) excludeFileIds.add(id);
+    }
+  }
+  for (const copy of rawCopies) {
+    if (!seasonIdSet.has(copy.trackedSeasonId)) continue;
+    for (const id of copy.fileIds) excludeFileIds.add(id);
+  }
+  let officialTitles: { episodeNumber: number; name: string | null; code: string }[] = [];
+  if (repo.listTmdbEnrichments) {
+    const rows = await repo
+      .listTmdbEnrichments([{ tmdbKind: "tv", tmdbId: ref.tmdbId }])
+      .catch(() => []);
+    const seasonData = rows.find((row) => row.seasonNumber === ref.seasonNumber)?.seasonData ?? null;
+    officialTitles = (seasonData?.episodes ?? []).map((ep) => ({
+      episodeNumber: ep.episodeNumber,
+      name: ep.name ?? null,
+      code: `S${String(ref.seasonNumber).padStart(2, "0")}E${String(ep.episodeNumber).padStart(2, "0")}`,
+    }));
+  }
+  const extras = await loadResolvedVarietyExtras({
+    seasonKey: `tmdb_tv_${ref.tmdbId}_s${ref.seasonNumber}`,
+    seasonStates,
+    storagesById: new Map(storages.map((s) => [s.id, s])),
+    excludeFileIds,
+    officialTitles,
+    listDirectoryTree,
+  });
+  const hit = extras.find(
+    (e) => e.entry.opaqueId === ref.opaqueId && e.displayNumber === ref.displayNumber,
+  );
+  if (!hit) return [];
+  return [
+    {
+      storage: hit.storage,
+      trackedSeasonId: hit.trackedSeasonId,
+      episodeCode: `EXTRA#${hit.entry.opaqueId}`,
+      fileId: hit.entry.sourceRef.fileId,
+      directoryId: hit.directoryId,
+      sizeBytes: hit.sizeBytes,
+      quality: null,
+      recordedAt: hit.recordedAt,
+    },
+  ];
+}
+
 export async function loadPlayableCopiesForItem(
   repo: WorkflowRepository,
   accountId: string,
   itemId: string,
+  listDirectoryTree?: VirtualEmbyContext["listDirectoryTree"],
 ): Promise<PlayableCopy[]> {
   const ref = parseEmbyItemId(itemId);
+  if (ref?.kind === "variety_extra") {
+    return loadVarietyExtraPlayableCopies(repo, accountId, ref, listDirectoryTree);
+  }
   if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
     return [];
   }
@@ -2012,7 +2349,8 @@ function buildSeasonDto(season: CatalogSeason, serverId: string): Record<string,
     IndexNumber: season.seasonNumber,
     Type: "Season",
     IsFolder: true,
-    ChildCount: season.episodes.length,
+    // Variety extras are extra items, not official episodes — they never inflate the count.
+    ChildCount: season.episodes.filter((e) => !e.isVarietyExtra).length,
     ...(season.overview ? { Overview: season.overview } : {}),
     ...(season.airDate ? { PremiereDate: `${season.airDate.slice(0, 10)}T00:00:00.000Z` } : {}),
     DateCreated: season.recordedAt || undefined,
@@ -2309,7 +2647,7 @@ export async function handleVirtualEmbyRequest(
     const itemId = segments[1];
     const mediaSourceId = req.query.get("MediaSourceId") ?? req.query.get("mediaSourceId") ?? undefined;
     const userAgent = req.headers.get("user-agent") ?? undefined;
-    let copies = await loadPlayableCopiesForItem(ctx.repository, account.id, itemId);
+    let copies = await loadPlayableCopiesForItem(ctx.repository, account.id, itemId, ctx.listDirectoryTree);
     if (ctx.familyPlaybackBinding && mediaSourceId) {
       const source = decodeEmbyMediaSourceId(mediaSourceId);
       if (!source || !copies.some((copy) => copy.storage.id === source.storageId && copy.fileId === source.fileId)) return { kind: "empty", status: 404 };
@@ -2534,10 +2872,17 @@ export async function handleVirtualEmbyRequest(
       ? ctx.catalogCache.getOrLoad(
           account.id,
           allowProxyStreams,
-          () => loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams }),
+          () =>
+            loadAccountCatalog(ctx.repository, account.id, {
+              allowProxyStreams,
+              ...(ctx.listDirectoryTree ? { listDirectoryTree: ctx.listDirectoryTree } : {}),
+            }),
           nowMs,
         )
-      : loadAccountCatalog(ctx.repository, account.id, { allowProxyStreams }),
+      : loadAccountCatalog(ctx.repository, account.id, {
+          allowProxyStreams,
+          ...(ctx.listDirectoryTree ? { listDirectoryTree: ctx.listDirectoryTree } : {}),
+        }),
     ensureVirtualEmbyImageSecret(ctx.repository),
   ]);
   const dtoCtx: DtoContext = { serverId, imageSecret, accountId: account.id, token, nowMs,
@@ -3304,7 +3649,12 @@ async function handleSubtitleStream(input: {
     return { kind: "json", status: 404, body: { error: "Invalid MediaSourceId" } };
   }
 
-  const copies = await loadPlayableCopiesForItem(input.ctx.repository, input.accountId, input.itemId);
+  const copies = await loadPlayableCopiesForItem(
+    input.ctx.repository,
+    input.accountId,
+    input.itemId,
+    input.ctx.listDirectoryTree,
+  );
   const copy = copies.find((c) => c.storage.id === decoded.storageId && c.fileId === decoded.fileId);
   if (!copy) {
     return { kind: "json", status: 404, body: { error: `Media source not found: ${input.mediaSourceId}` } };
@@ -3624,12 +3974,12 @@ async function handlePlaybackReport(
   const body = isRecord(rawBody) ? rawBody : {};
   const itemId = String(body["ItemId"] ?? body["itemId"] ?? "").trim();
   const ref = parseEmbyItemId(itemId);
-  if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
+  if (!ref || (ref.kind !== "movie" && ref.kind !== "episode" && ref.kind !== "variety_extra")) {
     return { kind: "empty", status: 204 };
   }
   const mediaType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
   const seasonNumber = ref.kind === "movie" ? 1 : ref.seasonNumber;
-  const episodeNumber = ref.kind === "movie" ? 1 : ref.episodeNumber;
+  const episodeNumber = ref.kind === "movie" ? 1 : ref.kind === "episode" ? ref.episodeNumber : ref.displayNumber;
 
   const existing = await repo.getPlaybackProgress({
     accountId,
@@ -3680,12 +4030,12 @@ async function handleSetPlayed(
   nowIso: string,
 ): Promise<VirtualEmbyResult> {
   const ref = parseEmbyItemId(itemId);
-  if (!ref || (ref.kind !== "movie" && ref.kind !== "episode")) {
+  if (!ref || (ref.kind !== "movie" && ref.kind !== "episode" && ref.kind !== "variety_extra")) {
     return { kind: "json", status: 404, body: { error: `Unknown item: ${itemId}` } };
   }
   const mediaType: MediaType = ref.kind === "movie" ? "movie" : ref.mediaType;
   const seasonNumber = ref.kind === "movie" ? 1 : ref.seasonNumber;
-  const episodeNumber = ref.kind === "movie" ? 1 : ref.episodeNumber;
+  const episodeNumber = ref.kind === "movie" ? 1 : ref.kind === "episode" ? ref.episodeNumber : ref.displayNumber;
 
   const existing = repo.getPlaybackProgress
     ? await repo.getPlaybackProgress({
@@ -4068,7 +4418,8 @@ function collectNextUpEpisodes(
     : [...catalog.tvSeries, ...catalog.animeSeries];
 
   for (const series of allSeries) {
-    const flat = series.seasons.flatMap((s) => s.episodes);
+    // Variety extras (加更 / 花絮 / 先导片) are outside the official episode order.
+    const flat = series.seasons.flatMap((s) => s.episodes).filter((ep) => !ep.isVarietyExtra);
     let lastInteractedIdx = -1;
     let latestPlayedAt = "";
     flat.forEach((ep, idx) => {

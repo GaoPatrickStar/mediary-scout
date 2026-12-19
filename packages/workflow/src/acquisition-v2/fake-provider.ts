@@ -29,6 +29,25 @@ export interface SimResourceCandidate {
   postedAt?: string;
   /** This work's own transfers of the same link over the last 30 days. */
   linkHistory?: string;
+  /** Agent-facing quality evidence parsed from this candidate's release title
+   *  (`qmeta:{...}`, see quality-selection.ts). Added ONLY on the snapshot view handed
+   *  to the agent — internal snapshots keep the raw candidate. Null/absent = unknown. */
+  qualityEvidence?: string | null;
+  /** Human-readable quality badge for the agent view (e.g. "4K HDR10 WEB-DL"). */
+  qualityLabel?: string | null;
+  /** True only when `qualityEvidence` is reliable enough to prove superiority
+   *  (filename/verified confidence + known resolution). False = 未知, never "low". */
+  qualityConfirmed?: boolean;
+  /** CN-01: compact read-only listing evidence when a share preview ran for this
+   *  candidate (episodes covered by the real file list, avg bytes, MKV share). */
+  selection?: {
+    listingStatus: "complete" | "partial" | "unavailable";
+    episodesCovered: number;
+    needCount: number;
+    mkvRatio?: number;
+    avgBytesPerEpisode?: number;
+    reasonCodes: string[];
+  };
 }
 
 export interface ResourceSnapshotV2 {

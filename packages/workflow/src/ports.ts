@@ -87,6 +87,23 @@ export interface AcquisitionDriveContext {
   space: DriveSpaceInfo | null;
 }
 
+/** One file entry from a READ-ONLY share listing (CN-01 preview; never a transfer). */
+export interface SharePreviewFile {
+  /** Path inside the share (e.g. "Season 1/Show S01E01.mkv"). */
+  path: string;
+  name: string;
+  sizeBytes?: number;
+  isFolder?: boolean;
+}
+
+/** Result of a read-only share listing. `requests` is what the preview consumed. */
+export interface SharePreviewListing {
+  status: "complete" | "partial" | "unavailable";
+  files: SharePreviewFile[];
+  reason?: string;
+  requests: number;
+}
+
 export interface StorageExecutor {
   /** Query the drive's total and used space in bytes. `totalBytes - usedBytes` may
    *  be negative when a drive is over-quota (e.g. expired SVIP). Returns null on a
@@ -131,6 +148,15 @@ export interface StorageExecutor {
   /** Run `fn` on the harness cleanup reserve. Executors without a per-run budget
    *  omit it; withStagingCleanup uses it when present. */
   withCleanupBudget?<T>(fn: () => Promise<T>): Promise<T>;
+  /** READ-ONLY listing of a share's files (CN-01 preview: decide before transferring).
+   *  Only brands with a share-listing API (123 / 夸克) implement it. Must NOT throw for
+   *  a dead / denied / unparseable share — return `{ status: "unavailable", ... }`.
+   *  Auth errors are the exception: they still surface so the drive can freeze. */
+  previewShare?(input: {
+    url: string;
+    password?: string;
+    maxRequests?: number;
+  }): Promise<SharePreviewListing>;
   /** Resolve a playable direct download URL for a single file id on this drive.
    *  Throws DriveFileNotFoundError if the file was deleted/trashed on the drive,
    *  and the brand's auth error if the credential expired. */

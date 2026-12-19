@@ -19,7 +19,13 @@ import type { PackageTreeFile, ResourceCandidate, TransferAttempt, TransferStatu
 import { episodeCodeFromFileName } from "./episode-code.js";
 import { isPan123AuthError } from "./pan123-client.js";
 import type { Pan123Client, Pan123Item, Pan123OfflineTask } from "./pan123-client.js";
-import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./ports.js";
+import type {
+  DriveDownloadLink,
+  SharePreviewFile,
+  SharePreviewListing,
+  StorageExecutor,
+  UnparsedVideoFile,
+} from "./ports.js";
 
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
 const DEFAULT_MIN_VIDEO_SIZE_BYTES = 10 * 1024 * 1024;
@@ -126,6 +132,61 @@ export class Pan123StorageExecutor implements StorageExecutor {
     this.offlineTaskPollIntervalMs = options.offlineTaskPollIntervalMs ?? 3000;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.now = options.now ?? (() => Date.now());
+  }
+
+  /** CN-01 read-only share preview: list a 123 share's files WITHOUT transferring.
+   *  Dead / denied / unparseable shares return `unavailable` (never throw); auth errors
+   *  still surface so the drive can freeze. Folder children are expanded one level,
+   *  bounded by `maxRequests` (hitting the bound marks the listing `partial`). */
+  async previewShare(input: { url: string; password?: string; maxRequests?: number }): Promise<SharePreviewListing> {
+    const parsed = parsePan123ShareUrl(input.url);
+    if (!parsed) return { status: "unavailable", files: [], reason: "unparseable_share_url", requests: 0 };
+    const sharePwd = input.password || parsed.sharePwd;
+    const maxRequests = Math.max(1, input.maxRequests ?? 4);
+    const files: SharePreviewFile[] = [];
+    let requests = 0;
+    let truncated = false;
+    try {
+      const root = await this.client.listShareDir({ shareKey: parsed.shareKey, sharePwd });
+      requests += 1;
+      const folders: Pan123Item[] = [];
+      for (const item of root) {
+        if (item.isFolder) {
+          folders.push(item);
+          files.push({ path: item.name, name: item.name, isFolder: true });
+        } else {
+          files.push({
+            path: item.name,
+            name: item.name,
+            ...(item.size > 0 ? { sizeBytes: item.size } : {}),
+          });
+        }
+      }
+      for (const folder of folders) {
+        if (requests >= maxRequests) {
+          truncated = true;
+          break;
+        }
+        const children = await this.client.listShareDir({
+          shareKey: parsed.shareKey,
+          sharePwd,
+          parentFileId: folder.id,
+        });
+        requests += 1;
+        for (const child of children) {
+          const path = `${folder.name}/${child.name}`;
+          if (child.isFolder) {
+            files.push({ path, name: child.name, isFolder: true });
+          } else {
+            files.push({ path, name: child.name, ...(child.size > 0 ? { sizeBytes: child.size } : {}) });
+          }
+        }
+      }
+      return { status: truncated ? "partial" : "complete", files, requests };
+    } catch (error) {
+      if (isPan123AuthError(error)) throw error;
+      return { status: "unavailable", files: [], reason: "share_listing_failed", requests };
+    }
   }
 
   async getSpace(): Promise<{ totalBytes: number; usedBytes: number } | null> {

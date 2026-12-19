@@ -18,6 +18,30 @@ export interface SeasonSyncInput {
   seasonNumber: number;
   /** Aired up to this episode (the should-exist range is E01..latestAiredEpisode). */
   latestAiredEpisode: number;
+  /** Episode numbers that are TMDB PLACEHOLDERS (no title, no air date — e.g. 现在就出发
+   *  S4 E21–E42, which TMDB fills with `Episode N` and no date). They are neither missing
+   *  nor obtained: they never trigger a search. Only set for seasons the operator opted
+   *  in to (CN-01 single-season switch). */
+  placeholderEpisodes?: readonly number[];
+}
+
+/** TMDB placeholder episodes among a season's episode states: a generic `Episode N` /
+ *  `第 N 集` title AND no air date. Anything with a real title (e.g. `第5期花絮特辑`) is a
+ *  real episode and is never treated as a placeholder. */
+export function placeholderEpisodeNumbers(episodes: readonly { episodeCode: string; title?: string | null; airDate?: string | null }[]): number[] {
+  const out: number[] = [];
+  for (const ep of episodes) {
+    const title = (ep.title ?? "").trim();
+    const generic = /^(?:Episode\s*\d+|第\s*\d+\s*集|第\s*\d+\s*期)$/i.test(title);
+    if (!generic) continue;
+    if (ep.airDate) continue;
+    try {
+      out.push(episodeNumberFromCode(ep.episodeCode));
+    } catch {
+      continue;
+    }
+  }
+  return [...new Set(out)].sort((a, b) => a - b);
 }
 
 export interface SeasonNeedResult {
@@ -39,9 +63,12 @@ export function syncSeasonNeed(input: {
   const obtained: string[] = [];
 
   for (const season of input.seasons) {
+    const placeholders = new Set(season.placeholderEpisodes ?? []);
     // Should-exist = aired episodes only; unaired are NOT missing.
     for (let episode = 1; episode <= season.latestAiredEpisode; episode += 1) {
       const code = episodeCode(season.seasonNumber, episode);
+      // A TMDB placeholder position (no title, no date) is neither missing nor obtained.
+      if (placeholders.has(episode)) continue;
       (have.has(code) ? obtained : missing).push(code);
     }
   }

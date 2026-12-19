@@ -1,5 +1,7 @@
 import {
   DEFAULT_ACCOUNT_ID,
+  episodeCode,
+  episodePartsFromCode,
   type AcquisitionSeasonScope,
   type AuditEvent,
   type EpisodeCopy,
@@ -34,7 +36,23 @@ import {
   type OfficialEpisodeTitle,
 } from "./episode-code.js";
 import { tmdbKindForMediaType } from "./tmdb-enrichment.js";
+import {
+  VARIETY_EXTRAS_SEASONS_SETTING_KEY,
+  parseVarietySeasonKeys,
+  varietySeasonKey,
+} from "./acquisition-v2/variety-extras.js";
+import { placeholderEpisodeNumbers } from "./acquisition-v2/sync-need.js";
 import { buildQualityEvidence, serializeQualityEvidence } from "./media-quality.js";
+import {
+  backfillAuditEventsForCopies,
+  provenancePrimaryStorageId,
+} from "./acquisition-v2/drive-return.js";
+import {
+  driveReturnRecycleEnabled,
+  findSeasonDirectoryOnDrive,
+  rangeProbePlayable,
+  runSeasonDriveReturnWiring,
+} from "./acquisition-v2/drive-return-wiring.js";
 import {
   createLocalSubtitleLandingPort,
   type LocalSubtitleLandingPort,
@@ -797,6 +815,8 @@ async function persistSingleSeason(input: {
   repository: WorkflowRepository;
   accountId?: string;
   connectedStorageId?: string | null;
+  /** Ordered active drives (drive_order) — the primary drive for provenance is drives[0]. */
+  drives?: AcquisitionDriveContext[];
   /** See recordTouchedSeasonCopies. */
   priorObtained?: ReadonlySet<string>;
 }): Promise<void> {
@@ -841,6 +861,65 @@ async function persistSingleSeason(input: {
     input.bridged.touchedTargetDrives,
     copies,
   );
+  // CN-02: record backfill provenance for episodes this run landed on a NON-primary drive
+  // — an explicit `drive_backfill` audit event is the ONLY proof a later patrol may use to
+  // return those episodes to the primary drive.
+  // CN-02 P2-A: the primary drive for provenance is the FIRST drive in drive_order
+  // (`drives` is already ordered). The drive that claimed this run's row (connectedStorageId
+  // / touchedTargetDrives[0]) may be a secondary one (patrol rows are claimed by the drive
+  // holding the most episodes), so it is only the fallback.
+  const provenancePrimary = provenancePrimaryStorageId({
+    ...(input.drives === undefined ? {} : { drives: input.drives }),
+    ...(input.connectedStorageId === undefined ? {} : { connectedStorageId: input.connectedStorageId }),
+    ...(input.bridged.touchedTargetDrives?.[0]?.storageId === undefined
+      ? {}
+      : { touchedFirstStorageId: input.bridged.touchedTargetDrives[0].storageId }),
+  });
+  const backfillEvents = backfillAuditEventsForCopies({
+    accountId,
+    seasonId: seasonResult.season.id,
+    primaryStorageId: provenancePrimary,
+    runId: input.workflowRun.id,
+    copies,
+  });
+  // CN-02: primary-drive return wiring. With the recycle switch OFF (default) this is
+  // READ-ONLY (plan + redacted audit event, no transfer, no recycle). Turning it on is a
+  // separate explicit user authorization.
+  // Protected episodes (manual pins / kept replacements) must never be touched; an
+  // unreadable list means "unknown" → the wiring skips the whole season (fail-closed).
+  const protection = await protectExistingOption({
+    repository: input.repository,
+    ...(input.accountId ? { accountId: input.accountId } : {}),
+    ...(input.connectedStorageId === undefined ? {} : { connectedStorageId: input.connectedStorageId }),
+    title: input.title,
+  });
+  const protectedEpisodes = protection.protectExisting?.episodes;
+  const returnResult = await runSeasonDriveReturnWiring({
+    accountId,
+    season: seasonResult.season,
+    runId: input.workflowRun.id,
+    now: () => input.workflowRun.finishedAt ?? input.workflowRun.startedAt,
+    primaryStorageId: provenancePrimary,
+    ...(input.drives === undefined ? {} : { drives: input.drives }),
+    repository: input.repository,
+    resourceSnapshots: input.bridged.resourceSnapshots,
+    // Runtime grayscale switch (env MEDIARY_SCOUT_DRIVE_RETURN_RECYCLE=1); OFF by default.
+    recycleEnabled: driveReturnRecycleEnabled(),
+    probePlayable: ({ url }) => rangeProbePlayable({ url }),
+    resolveSeasonDirectoryId: async (storageId) => {
+      const drive = input.drives?.find((d) => d.storageId === storageId);
+      if (!drive) return null;
+      return findSeasonDirectoryOnDrive({
+        executor: drive.storage,
+        drive,
+        tmdbId: input.title.tmdbId,
+        seasonNumber: seasonResult.season.seasonNumber,
+      });
+    },
+    ...(protectedEpisodes === undefined ? {} : { protectedEpisodes }),
+    replaceInProgress: input.bridged.replacement !== undefined,
+  }).catch(() => null);
+  const returnEvents = returnResult?.auditEvents ?? [];
   await input.repository.saveWorkflowRunSnapshot({
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
@@ -853,7 +932,7 @@ async function persistSingleSeason(input: {
       trackedSeasonId: seasonResult.season.id,
       startedAt: input.workflowRun.startedAt,
       finishedAt: input.workflowRun.finishedAt,
-      auditEvents: input.bridged.auditEvents,
+      auditEvents: [...input.bridged.auditEvents, ...backfillEvents, ...returnEvents],
     },
     episodes: primaryEpisodes,
     resourceSnapshots: input.bridged.resourceSnapshots,
@@ -877,6 +956,7 @@ export async function runType2InitializationV2AndPersist(
         latestAiredEpisode: input.season.latestAiredEpisode,
         qualityPreference: input.season.qualityPreference,
         status: input.season.status,
+        ...(await varietyPlaceholderOption(input, input.title, input.season.seasonNumber)),
       },
     ],
     categoryParentId: input.categoryParentId,
@@ -908,8 +988,43 @@ export async function runType2InitializationV2AndPersist(
     repository: input.repository,
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId != null ? { connectedStorageId: input.connectedStorageId } : {}),
+    ...(input.drives === undefined ? {} : { drives: input.drives }),
   });
   return bridged;
+}
+
+/** CN-01 single-season switch: for a season opted in to variety-extras handling, return
+ *  the TMDB placeholder positions (no title, no date) that must NOT be treated as missing
+ *  (E21–E42 of 现在就出发 S4). Every other season — and any read error — returns {} so the
+ *  need stays exactly as before. */
+async function varietyPlaceholderOption(
+  input: { repository: WorkflowRepository; accountId?: string },
+  title: { type: string; tmdbId: number },
+  seasonNumber: number,
+): Promise<{ placeholderEpisodes?: readonly number[] }> {
+  try {
+    const accountId = input.accountId ?? DEFAULT_ACCOUNT_ID;
+    const raw = await input.repository.getAccountSetting(accountId, VARIETY_EXTRAS_SEASONS_SETTING_KEY);
+    const keys = parseVarietySeasonKeys(raw);
+    const key = varietySeasonKey(title.type, title.tmdbId, seasonNumber);
+    if (!keys.includes(key)) return {};
+    // ⚠️ Read the placeholder positions from the TMDB season cache ONLY. `episode_states`
+    // carries generic titles (`Episode N`) with no air date for EVERY episode, so judging
+    // from it would mark the whole season as placeholder and silently zero out the need.
+    const rows = await input.repository.listTmdbEnrichments?.([{ tmdbKind: "tv", tmdbId: title.tmdbId }]) ?? [];
+    const season = rows.find((row) => row.seasonNumber === seasonNumber)?.seasonData ?? null;
+    if (!season) return {};
+    const placeholders = placeholderEpisodeNumbers(
+      season.episodes.map((ep) => ({
+        episodeCode: episodeCode(seasonNumber, ep.episodeNumber),
+        title: ep.name,
+        airDate: ep.airDate,
+      })),
+    );
+    return placeholders.length > 0 ? { placeholderEpisodes: placeholders } : {};
+  } catch {
+    return {};
+  }
 }
 
 export async function runType3MonitoringV2AndPersist(
@@ -927,6 +1042,11 @@ export async function runType3MonitoringV2AndPersist(
   const now = resolveNow(input);
   const localObtained = new Set(input.episodes.filter((episode) => episode.obtained).map((episode) => episode.episodeCode));
   const obtainedAnywhere = new Set([...localObtained, ...(input.crossDriveObtained ?? [])]);
+  // CN-01: for a season opted in to variety-extras handling, TMDB placeholder positions
+  // (no title, no date — 现在就出发 S4 E21–E42) must never enter the need, so a patrol
+  // stops re-searching them. Absent for every other season.
+  const placeholderOption = await varietyPlaceholderOption(input, input.title, input.season.seasonNumber);
+  const placeholderSet = new Set(placeholderOption.placeholderEpisodes ?? []);
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "type3",
@@ -937,6 +1057,7 @@ export async function runType3MonitoringV2AndPersist(
         latestAiredEpisode: input.season.latestAiredEpisode,
         qualityPreference: input.season.qualityPreference,
         status: input.season.status,
+        ...placeholderOption,
       },
     ],
     categoryParentId: input.categoryParentId,
@@ -954,7 +1075,12 @@ export async function runType3MonitoringV2AndPersist(
     onProgress: progressAndTraceSink({
       repository: input.repository,
       workflowRunId: input.workflowRun.id,
-      neededHint: input.episodes.filter((episode) => episode.airStatus === "aired" && !obtainedAnywhere.has(episode.episodeCode)).length,
+      neededHint: input.episodes.filter(
+        (episode) =>
+          episode.airStatus === "aired" &&
+          !obtainedAnywhere.has(episode.episodeCode) &&
+          !placeholderSet.has(episodePartsFromCode(episode.episodeCode).episodeNumber),
+      ).length,
       storage: input.storage,
     }),
     ...passthrough(input, [input.season.seasonNumber]),
@@ -975,6 +1101,7 @@ export async function runType3MonitoringV2AndPersist(
     repository: input.repository,
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId != null ? { connectedStorageId: input.connectedStorageId } : {}),
+    ...(input.drives === undefined ? {} : { drives: input.drives }),
     priorObtained: localObtained,
   });
   return bridged;
@@ -1021,12 +1148,15 @@ export async function runSeriesInitializationV2AndPersist(
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "series",
-    seasons: input.seasons.map((season) => ({
-      seasonNumber: season.seasonNumber,
-      totalEpisodes: season.totalEpisodes,
-      latestAiredEpisode: season.latestAiredEpisode,
-      qualityPreference: quality,
-    })),
+    seasons: await Promise.all(
+      input.seasons.map(async (season) => ({
+        seasonNumber: season.seasonNumber,
+        totalEpisodes: season.totalEpisodes,
+        latestAiredEpisode: season.latestAiredEpisode,
+        qualityPreference: quality,
+        ...(await varietyPlaceholderOption(input, input.title, season.seasonNumber)),
+      })),
+    ),
     categoryParentId: input.categoryParentId,
     resourceProvider: input.resourceProvider,
     storage: input.storage,

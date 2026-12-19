@@ -1992,6 +1992,35 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return result.rows.map((row) => mapPgEpisodeCopyRow(row));
   }
 
+  /** CN-02: audit events of this season's persisted runs (backfill provenance). */
+  async listSeasonRunAuditEvents(trackedSeasonId: string): Promise<
+    Array<{ id: string; auditEvents: Array<{ type: string; message: string; data?: Record<string, unknown> }> }>
+  > {
+    await this.ensureSchema();
+    const result = await this.pool.query<{ id: string; payload: unknown }>(
+      "SELECT id, payload FROM workflow_runs WHERE tracked_season_id = $1",
+      [trackedSeasonId],
+    );
+    const out: Array<{ id: string; auditEvents: Array<{ type: string; message: string; data?: Record<string, unknown> }> }> = [];
+    for (const row of result.rows) {
+      let parsed: { id?: string; auditEvents?: Array<{ type: string; message: string; data?: Record<string, unknown> }> };
+      if (typeof row.payload === "string") {
+        try {
+          parsed = JSON.parse(row.payload) as typeof parsed;
+        } catch {
+          continue;
+        }
+      } else {
+        parsed = (row.payload ?? {}) as typeof parsed;
+      }
+      out.push({
+        id: parsed.id ?? row.id,
+        auditEvents: Array.isArray(parsed.auditEvents) ? parsed.auditEvents : [],
+      });
+    }
+    return out;
+  }
+
   async listEpisodeCopiesForSeasons(trackedSeasonIds: readonly string[]): Promise<EpisodeCopy[]> {
     if (trackedSeasonIds.length === 0) return [];
     await this.ensureSchema();

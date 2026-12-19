@@ -108,6 +108,9 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
     seasons: request.seasons.map((season) => ({
       seasonNumber: season.seasonNumber,
       latestAiredEpisode: season.latestAiredEpisode,
+      ...(season.placeholderEpisodes && season.placeholderEpisodes.length > 0
+        ? { placeholderEpisodes: season.placeholderEpisodes }
+        : {}),
     })),
     qualityPreference: request.seasons[0]!.qualityPreference,
     searchHints: getSearchRecipe(profile),
