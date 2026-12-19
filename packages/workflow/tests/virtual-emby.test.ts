@@ -10,6 +10,7 @@ import {
   buildQualityEvidence,
   createEpisodeStates,
   createVirtualEmbyPlaybackToken,
+  embyUserIdForAccount,
   encodeEmbyMediaSourceId,
   ensureVirtualEmbyToken,
   handleVirtualEmbyRequest,
@@ -22,6 +23,9 @@ import {
   type TrackedSeason,
   type VirtualEmbyContext,
 } from "../src/index.js";
+
+/** CN 线多用户隔离：Emby UserId 由账号 ID 派生（见 virtual-emby.ts embyUserIdForAccount）。 */
+const OWNER_EMBY_USER_ID = embyUserIdForAccount(DEFAULT_ACCOUNT_ID);
 
 async function seedCatalog(repo: InMemoryWorkflowRepository) {
   await repo.createAccount({
@@ -335,7 +339,7 @@ describe("Virtual Emby Server", () => {
     const ctx = { repository: repo, resolveDownloadLink: vi.fn() };
 
     const views = await handleVirtualEmbyRequest(
-      makeReq("GET", "/Users/u1/Views", { token: ownerToken }),
+      makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Views`, { token: ownerToken }),
       ctx,
     );
     expect(statusOf(views)).toBe(200);
@@ -348,7 +352,7 @@ describe("Virtual Emby Server", () => {
 
     // Latest MUST return a bare array (Infuse / 网易爆米花 contract)
     const latest = await handleVirtualEmbyRequest(
-      makeReq("GET", "/Users/u1/Items/Latest", { token: ownerToken, query: { ParentId: EMBY_LIBRARY_IDS.movies } }),
+      makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Items/Latest`, { token: ownerToken, query: { ParentId: EMBY_LIBRARY_IDS.movies } }),
       ctx,
     );
     expect(statusOf(latest)).toBe(200);
@@ -398,7 +402,7 @@ describe("Virtual Emby Server", () => {
     const expectedIds = [EMBY_LIBRARY_IDS.movies, EMBY_LIBRARY_IDS.tv, EMBY_LIBRARY_IDS.variety, EMBY_LIBRARY_IDS.anime];
     const expectedNames = ["电影", "电视剧", "综艺", "动漫"];
 
-    for (const path of ["/Users/u1/Items", "/Items", "/Users/u1/Views", "/Library/MediaFolders"]) {
+    for (const path of [`/Users/${OWNER_EMBY_USER_ID}/Items`, "/Items", `/Users/${OWNER_EMBY_USER_ID}/Views`, "/Library/MediaFolders"]) {
       const result = await handleVirtualEmbyRequest(makeReq("GET", path, {
         token: ownerToken,
         query: { ExcludeItemTypes: "Audio,Book,MusicVideo,Game,MusicAlbum,Photo", Limit: "50" },
@@ -483,7 +487,7 @@ describe("Virtual Emby Server", () => {
       expect(items.map((item) => item.Id)).toEqual([seriesId]);
       expect(items[0]?.ParentId).toBe(libraryId);
     }
-    const latest = await handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Items/Latest", {
+    const latest = await handleVirtualEmbyRequest(makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Items/Latest`, {
       token: ownerToken, query: { ParentId: EMBY_LIBRARY_IDS.variety, IncludeItemTypes: "Movie,Series" },
     }), ctx);
     if (latest.kind === "json") expect((latest.body as Array<{ Id: string }>).map((item) => item.Id)).toEqual(["tv_1399"]);
@@ -603,7 +607,7 @@ describe("Virtual Emby Server", () => {
 
     // Resume returns Fight Club
     const resume = await handleVirtualEmbyRequest(
-      makeReq("GET", "/Users/u1/Items/Resume", { token: ownerToken }),
+      makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Items/Resume`, { token: ownerToken }),
       ctx,
     );
     expect(statusOf(resume)).toBe(200);
@@ -616,7 +620,7 @@ describe("Virtual Emby Server", () => {
 
     // Mark S01E01 played → NextUp returns S01E02!
     const played = await handleVirtualEmbyRequest(
-      makeReq("POST", "/Users/u1/PlayedItems/ep_tv_1399_1_1", { token: ownerToken }),
+      makeReq("POST", `/Users/${OWNER_EMBY_USER_ID}/PlayedItems/ep_tv_1399_1_1`, { token: ownerToken }),
       ctx,
     );
     expect(statusOf(played)).toBe(200);
@@ -686,7 +690,7 @@ describe("Virtual Emby Server", () => {
 
     // ...is REJECTED on catalog/Views endpoints...
     const wrongRoute = await handleVirtualEmbyRequest(
-      makeReq("GET", "/Users/u1/Views", { query: { api_key: scopedTok } }),
+      makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Views`, { query: { api_key: scopedTok } }),
       { repository: repo, resolveDownloadLink: resolveLink, now: () => nowIso },
     );
     expect(statusOf(wrongRoute)).toBe(401);
@@ -835,7 +839,7 @@ describe("Virtual Emby Server", () => {
     });
 
     const remoteMovies = await handleVirtualEmbyRequest(
-      makeReq("GET", "/Users/u1/Items", {
+      makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Items`, {
         token: ownerToken,
         query: { ParentId: "lib_movies" },
       }),
@@ -964,7 +968,7 @@ describe("Virtual Emby Server", () => {
     // 3. Views issue a stateless HMAC-authenticated library cover tag; matching tag resolves 302 in O(1),
     //    while untagged, tampered, or wrong-library requests return 404 without DB scanning.
     const views = await handleVirtualEmbyRequest(
-      makeReq("GET", "/Users/u1/Views", { token: ownerToken }),
+      makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Views`, { token: ownerToken }),
       ctx,
     );
     expect(statusOf(views)).toBe(200);
@@ -1450,16 +1454,16 @@ describe("Virtual Emby Server", () => {
 
     // 5. User-scoped PlaybackInfo + detail-screen probe routes all return valid 200 payloads
     const userPb = await handleVirtualEmbyRequest(
-      makeReq("POST", "/Users/u1/Items/mov_550/PlaybackInfo", { token: ownerToken }),
+      makeReq("POST", `/Users/${OWNER_EMBY_USER_ID}/Items/mov_550/PlaybackInfo`, { token: ownerToken }),
       ctx,
     );
     expect(statusOf(userPb)).toBe(200);
     for (const probePath of [
       "/Items/mov_550/ThemeMedia",
-      "/Users/u1/Items/mov_550/ThemeMedia",
-      "/Users/u1/Items/mov_550/Similar",
+      `/Users/${OWNER_EMBY_USER_ID}/Items/mov_550/ThemeMedia`,
+      `/Users/${OWNER_EMBY_USER_ID}/Items/mov_550/Similar`,
       "/Items/mov_550/Intros",
-      "/Users/u1/Items/mov_550/LocalTrailers",
+      `/Users/${OWNER_EMBY_USER_ID}/Items/mov_550/LocalTrailers`,
       "/Items/mov_550/SpecialFeatures",
       "/Items/mov_550/Ancestors",
       "/Movies/mov_550/Similar",
@@ -1511,7 +1515,7 @@ describe("Virtual Emby Server", () => {
       expect(genreId).toMatch(/^genre_/);
     }
     const byGenre = await handleVirtualEmbyRequest(
-      makeReq("GET", "/Users/u1/Items", {
+      makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Items`, {
         token: ownerToken,
         query: { ParentId: "lib_movies", GenreIds: genreId, Years: "1999", PersonIds: "person_819" },
       }),
@@ -1522,7 +1526,7 @@ describe("Virtual Emby Server", () => {
       expect((byGenre.body as { Items: Array<{ Id: string }> }).Items.map((i) => i.Id)).toEqual(["mov_550"]);
     }
     const missYear = await handleVirtualEmbyRequest(
-      makeReq("GET", "/Users/u1/Items", {
+      makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Items`, {
         token: ownerToken,
         query: { ParentId: "lib_movies", Years: "2025" },
       }),
@@ -1551,17 +1555,17 @@ describe("Virtual Emby Server", () => {
 
     // 1. Burst of concurrent sync calls coalesces into ONE DB catalog load.
     await Promise.all([
-      handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Views", { token: ownerToken }), ctx),
-      handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Items/Latest", { token: ownerToken }), ctx),
-      handleVirtualEmbyRequest(makeReq("GET", "/Users/u1/Items", { token: ownerToken, query: { ParentId: "lib_movies" } }), ctx),
+      handleVirtualEmbyRequest(makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Views`, { token: ownerToken }), ctx),
+      handleVirtualEmbyRequest(makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Items/Latest`, { token: ownerToken }), ctx),
+      handleVirtualEmbyRequest(makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Items`, { token: ownerToken, query: { ParentId: "lib_movies" } }), ctx),
       handleVirtualEmbyRequest(makeReq("GET", "/Items/Counts", { token: ownerToken }), ctx),
     ]);
     expect(listSpy).toHaveBeenCalledTimes(1);
 
     // 2. Marking an item played immediately invalidates the catalog cache so the next read sees Played: true.
-    await handleVirtualEmbyRequest(makeReq("POST", "/Users/u1/PlayedItems/mov_550", { token: ownerToken }), ctx);
+    await handleVirtualEmbyRequest(makeReq("POST", `/Users/${OWNER_EMBY_USER_ID}/PlayedItems/mov_550`, { token: ownerToken }), ctx);
     const afterPlayed = await handleVirtualEmbyRequest(
-      makeReq("GET", "/Users/u1/Items/mov_550", { token: ownerToken }),
+      makeReq("GET", `/Users/${OWNER_EMBY_USER_ID}/Items/mov_550`, { token: ownerToken }),
       ctx,
     );
     expect(listSpy).toHaveBeenCalledTimes(2);
