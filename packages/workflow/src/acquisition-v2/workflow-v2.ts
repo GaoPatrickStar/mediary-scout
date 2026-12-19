@@ -36,6 +36,9 @@ export interface V2WorkflowSeason {
   seasonNumber: number;
   /** Aired up to this episode (should-exist = E01..latestAiredEpisode). */
   latestAiredEpisode: number;
+  /** TMDB placeholder positions (no title, no date) that must NOT be treated as missing
+   *  (CN-01 single-season switch; empty for every other season). */
+  placeholderEpisodes?: readonly number[];
 }
 
 export interface RunAcquisitionV2WorkflowRequest {
@@ -172,6 +175,9 @@ export async function runAcquisitionV2Workflow(
   const seasonsForSync = request.seasons.map((season) => ({
     seasonNumber: season.seasonNumber,
     latestAiredEpisode: season.latestAiredEpisode,
+    ...(season.placeholderEpisodes && season.placeholderEpisodes.length > 0
+      ? { placeholderEpisodes: season.placeholderEpisodes }
+      : {}),
   }));
   const priorObtained = request.priorObtained ?? [];
 

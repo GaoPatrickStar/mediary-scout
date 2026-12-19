@@ -1,5 +1,7 @@
 import {
   DEFAULT_ACCOUNT_ID,
+  episodeCode,
+  episodePartsFromCode,
   type AcquisitionSeasonScope,
   type AuditEvent,
   type EpisodeCopy,
@@ -34,6 +36,12 @@ import {
   type OfficialEpisodeTitle,
 } from "./episode-code.js";
 import { tmdbKindForMediaType } from "./tmdb-enrichment.js";
+import {
+  VARIETY_EXTRAS_SEASONS_SETTING_KEY,
+  parseVarietySeasonKeys,
+  varietySeasonKey,
+} from "./acquisition-v2/variety-extras.js";
+import { placeholderEpisodeNumbers } from "./acquisition-v2/sync-need.js";
 import { buildQualityEvidence, serializeQualityEvidence } from "./media-quality.js";
 import {
   backfillAuditEventsForCopies,
@@ -948,6 +956,7 @@ export async function runType2InitializationV2AndPersist(
         latestAiredEpisode: input.season.latestAiredEpisode,
         qualityPreference: input.season.qualityPreference,
         status: input.season.status,
+        ...(await varietyPlaceholderOption(input, input.title, input.season.seasonNumber)),
       },
     ],
     categoryParentId: input.categoryParentId,
@@ -984,6 +993,40 @@ export async function runType2InitializationV2AndPersist(
   return bridged;
 }
 
+/** CN-01 single-season switch: for a season opted in to variety-extras handling, return
+ *  the TMDB placeholder positions (no title, no date) that must NOT be treated as missing
+ *  (E21–E42 of 现在就出发 S4). Every other season — and any read error — returns {} so the
+ *  need stays exactly as before. */
+async function varietyPlaceholderOption(
+  input: { repository: WorkflowRepository; accountId?: string },
+  title: { type: string; tmdbId: number },
+  seasonNumber: number,
+): Promise<{ placeholderEpisodes?: readonly number[] }> {
+  try {
+    const accountId = input.accountId ?? DEFAULT_ACCOUNT_ID;
+    const raw = await input.repository.getAccountSetting(accountId, VARIETY_EXTRAS_SEASONS_SETTING_KEY);
+    const keys = parseVarietySeasonKeys(raw);
+    const key = varietySeasonKey(title.type, title.tmdbId, seasonNumber);
+    if (!keys.includes(key)) return {};
+    // ⚠️ Read the placeholder positions from the TMDB season cache ONLY. `episode_states`
+    // carries generic titles (`Episode N`) with no air date for EVERY episode, so judging
+    // from it would mark the whole season as placeholder and silently zero out the need.
+    const rows = await input.repository.listTmdbEnrichments?.([{ tmdbKind: "tv", tmdbId: title.tmdbId }]) ?? [];
+    const season = rows.find((row) => row.seasonNumber === seasonNumber)?.seasonData ?? null;
+    if (!season) return {};
+    const placeholders = placeholderEpisodeNumbers(
+      season.episodes.map((ep) => ({
+        episodeCode: episodeCode(seasonNumber, ep.episodeNumber),
+        title: ep.name,
+        airDate: ep.airDate,
+      })),
+    );
+    return placeholders.length > 0 ? { placeholderEpisodes: placeholders } : {};
+  } catch {
+    return {};
+  }
+}
+
 export async function runType3MonitoringV2AndPersist(
   input: TvV2Common & {
     season: TrackedSeason;
@@ -999,6 +1042,11 @@ export async function runType3MonitoringV2AndPersist(
   const now = resolveNow(input);
   const localObtained = new Set(input.episodes.filter((episode) => episode.obtained).map((episode) => episode.episodeCode));
   const obtainedAnywhere = new Set([...localObtained, ...(input.crossDriveObtained ?? [])]);
+  // CN-01: for a season opted in to variety-extras handling, TMDB placeholder positions
+  // (no title, no date — 现在就出发 S4 E21–E42) must never enter the need, so a patrol
+  // stops re-searching them. Absent for every other season.
+  const placeholderOption = await varietyPlaceholderOption(input, input.title, input.season.seasonNumber);
+  const placeholderSet = new Set(placeholderOption.placeholderEpisodes ?? []);
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "type3",
@@ -1009,6 +1057,7 @@ export async function runType3MonitoringV2AndPersist(
         latestAiredEpisode: input.season.latestAiredEpisode,
         qualityPreference: input.season.qualityPreference,
         status: input.season.status,
+        ...placeholderOption,
       },
     ],
     categoryParentId: input.categoryParentId,
@@ -1026,7 +1075,12 @@ export async function runType3MonitoringV2AndPersist(
     onProgress: progressAndTraceSink({
       repository: input.repository,
       workflowRunId: input.workflowRun.id,
-      neededHint: input.episodes.filter((episode) => episode.airStatus === "aired" && !obtainedAnywhere.has(episode.episodeCode)).length,
+      neededHint: input.episodes.filter(
+        (episode) =>
+          episode.airStatus === "aired" &&
+          !obtainedAnywhere.has(episode.episodeCode) &&
+          !placeholderSet.has(episodePartsFromCode(episode.episodeCode).episodeNumber),
+      ).length,
       storage: input.storage,
     }),
     ...passthrough(input, [input.season.seasonNumber]),
@@ -1094,12 +1148,15 @@ export async function runSeriesInitializationV2AndPersist(
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "series",
-    seasons: input.seasons.map((season) => ({
-      seasonNumber: season.seasonNumber,
-      totalEpisodes: season.totalEpisodes,
-      latestAiredEpisode: season.latestAiredEpisode,
-      qualityPreference: quality,
-    })),
+    seasons: await Promise.all(
+      input.seasons.map(async (season) => ({
+        seasonNumber: season.seasonNumber,
+        totalEpisodes: season.totalEpisodes,
+        latestAiredEpisode: season.latestAiredEpisode,
+        qualityPreference: quality,
+        ...(await varietyPlaceholderOption(input, input.title, season.seasonNumber)),
+      })),
+    ),
     categoryParentId: input.categoryParentId,
     resourceProvider: input.resourceProvider,
     storage: input.storage,

@@ -83,6 +83,7 @@ export * from "./acquisition-v2/share-preview.js";
 export * from "./acquisition-v2/drive-return.js";
 export * from "./acquisition-v2/drive-return-executor.js";
 export * from "./acquisition-v2/drive-return-wiring.js";
+export * from "./acquisition-v2/variety-extras.js";
 export * from "./acquisition-v2/link-history.js";
 export * from "./acquisition-v2/title-research.js";
 export * from "./acquisition-v2/search-profile.js";

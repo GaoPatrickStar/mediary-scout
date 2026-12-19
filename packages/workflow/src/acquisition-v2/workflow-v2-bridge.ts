@@ -56,6 +56,9 @@ export interface V2BridgeSeasonIntent {
    *  completed iff fully acquired), so a stale "completed" never sticks a season
    *  that still has a real gap. Kept only so callers can pass their row through. */
   status?: SeasonStatus;
+  /** TMDB placeholder positions (no title, no date) excluded from the need — CN-01
+   *  single-season switch; absent for every other season. */
+  placeholderEpisodes?: readonly number[];
 }
 
 export interface BridgedSeasonResult {
