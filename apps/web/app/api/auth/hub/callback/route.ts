@@ -13,9 +13,8 @@ import { SESSION_COOKIE_NAME, createLoginSession, isCookieSecure } from "../../.
 const SESSION_MAX_AGE = 30 * 24 * 60 * 60;
 
 function failure(request: NextRequest, code: string): NextResponse {
-  const target = new URL("/login", request.url);
-  target.searchParams.set("hub_error", code);
-  const response = NextResponse.redirect(target, 303);
+  void request;
+  const response = new NextResponse(null, { status: 303, headers: { location: `/login?hub_error=${encodeURIComponent(code)}` } });
   response.cookies.set(HUB_STATE_COOKIE, "", { httpOnly: true, sameSite: "lax", path: "/api/auth/hub", maxAge: 0 });
   response.headers.set("Cache-Control", "private, no-store");
   return response;
@@ -37,7 +36,7 @@ export async function GET(request: NextRequest) {
     const identity = await exchangeHubCode({ code, redirectUri: config.redirectUri, codeVerifier: saved.verifier });
     const account = await resolveHubLoginAccount(identity);
     const signedCookie = await createLoginSession(account.accountId);
-    const response = NextResponse.redirect(target, 303);
+    const response = new NextResponse(null, { status: 303, headers: { location: saved.next } });
     response.cookies.set(SESSION_COOKIE_NAME, signedCookie, {
       httpOnly: true,
       sameSite: "lax",
