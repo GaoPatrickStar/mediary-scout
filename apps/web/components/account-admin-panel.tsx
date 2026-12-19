@@ -11,11 +11,15 @@ interface ManagedAccount {
   isOwner: boolean;
   createdAt: string;
   driveCount: number;
+  /** CN-02: account is linked to a HUB identity — its password is managed in HUB. */
+  hubManaged?: boolean;
 }
 
 /** Owner-only account list with per-user password reset. The owner check is also
  *  enforced server-side in resetUserPasswordAction — this UI is convenience, not the
- *  gate. Resetting never touches the user's drives or library. */
+ *  gate. Resetting never touches the user's drives or library.
+ *  CN-02: HUB-managed accounts have no usable local password, so their row is marked
+ *  "HUB 管理" and the reset button is hidden. */
 export function AccountAdminPanel({ accounts }: { accounts: ManagedAccount[] }) {
   return (
     <div className="account-admin">
@@ -58,12 +62,15 @@ function AccountAdminRow({ account }: { account: ManagedAccount }) {
       <div className="account-admin-info">
         <span className="account-admin-name">{account.username}</span>
         {account.isOwner ? <span className="account-identity-owner">站主</span> : null}
+        {account.hubManaged ? <span className="hub-badge tone-muted">HUB 管理</span> : null}
         <span className="account-admin-meta">
           {created} · {account.driveCount} 个网盘
         </span>
       </div>
       <div className="account-admin-action">
-        {open ? (
+        {account.hubManaged ? (
+          <span className="account-admin-meta">密码在 HUB 管理</span>
+        ) : open ? (
           <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
             <input
               type="text"

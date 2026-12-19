@@ -298,7 +298,9 @@ async function AccountManagementSection() {
             <Users size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
             账号管理
           </h2>
-          <p className="panel-note">作为站主，你可以为忘记密码的用户重置密码（不影响他们的网盘和媒体库）</p>
+          <p className="panel-note">
+            作为站主，你可以为忘记密码的用户重置密码（不影响他们的网盘和媒体库）；由 HUB 管理的账号密码在 HUB 中修改
+          </p>
         </div>
       </div>
       <AccountAdminPanel accounts={accounts} />
