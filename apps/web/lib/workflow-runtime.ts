@@ -392,6 +392,10 @@ export async function resetUserPassword(
   if (!target) {
     return { ok: false, error: "账号不存在。" };
   }
+  const { isHubSsoEnabled, isHubManagedAccount } = await import("./hub-sso");
+  if (isHubSsoEnabled() && await isHubManagedAccount(targetAccountId)) {
+    return { ok: false, error: "该账号由 HUB 管理，密码请在 HUB 中修改。" };
+  }
   await repo.setAccountPassword(targetAccountId, await hashPassword(newPassword));
   await repo.deleteSessionsForAccount(targetAccountId);
   return { ok: true };

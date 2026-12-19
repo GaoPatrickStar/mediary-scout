@@ -190,11 +190,19 @@ export async function exchangeHubCode(input: { code: string; redirectUri: string
 
 export async function fetchHubMembers(): Promise<HubIdentity[]> {
   const raw = await hubRequest<{ items?: unknown[] }>("/api/scout/members");
-  if (!Array.isArray(raw.items)) throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "HUB 登录服务返回无效。");
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.items)) {
+    throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "HUB 登录服务返回无效。");
+  }
   const items: HubIdentity[] = [];
   for (const item of raw.items) {
+    if (!item || typeof item !== "object") {
+      throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "HUB 登录服务返回无效。");
+    }
     const identity = validIdentity({ ...(item as Record<string, unknown>), displayName: (item as Record<string, unknown>).name, sub: (item as Record<string, unknown>).id });
-    if (identity) items.push(identity);
+    if (!identity) {
+      throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "HUB 登录服务返回无效。");
+    }
+    items.push(identity);
   }
   return items;
 }

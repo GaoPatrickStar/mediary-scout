@@ -30,12 +30,12 @@ export async function GET(request: NextRequest) {
   const saved = await openHubState(request.cookies.get(HUB_STATE_COOKIE)?.value);
   if (!code || !state || !saved || saved.state !== state) return failure(request, "HUB_STATE_INVALID");
   try {
+    const target = new URL(saved.next, request.url);
+    if (target.origin !== request.nextUrl.origin) return failure(request, "HUB_STATE_INVALID");
     const config = getHubSsoConfig(`${request.nextUrl.origin}/api/auth/hub/callback`);
     const identity = await exchangeHubCode({ code, redirectUri: config.redirectUri, codeVerifier: saved.verifier });
     const account = await resolveHubLoginAccount(identity);
     const signedCookie = await createLoginSession(account.accountId);
-    const target = new URL(saved.next, request.url);
-    if (target.origin !== request.nextUrl.origin) return failure(request, "HUB_STATE_INVALID");
     const response = NextResponse.redirect(target, 303);
     response.cookies.set(SESSION_COOKIE_NAME, signedCookie, {
       httpOnly: true,

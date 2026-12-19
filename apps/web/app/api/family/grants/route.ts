@@ -3,7 +3,7 @@ import { requireFamilyOwner, runFamilyRoute, familyJson, familyQuery, familyKey,
 import { FamilyServiceError, listFamilyGrants, grantFamilyStorage } from "../../../../lib/family-share-service";
 import { grantSchema } from "../../../../lib/family-share-schemas";
 import type { FamilyGrantTargetPayload } from "../../../../lib/family-share-types";
-import { HubSsoError, getHubIdentityForGrant } from "../../../../lib/hub-sso";
+import { HubSsoError, getHubIdentityForGrant, isHubSsoEnabled } from "../../../../lib/hub-sso";
 
 export async function GET(request: NextRequest) {
   return runFamilyRoute(request, async c => {
@@ -19,6 +19,9 @@ export async function POST(request: NextRequest) {
     const key = familyKey(request);
     const body = (await familyBody(request, grantSchema)) as FamilyGrantTargetPayload;
     if ("hubUserId" in body) {
+      if (!isHubSsoEnabled()) {
+        throw new FamilyServiceError(409, "HUB_SSO_DISABLED", "conflict", "HUB 登录未启用，请使用 memberId 授权。");
+      }
       let identity;
       try {
         identity = await getHubIdentityForGrant(body.hubUserId);
