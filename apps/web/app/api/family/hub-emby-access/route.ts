@@ -48,7 +48,7 @@ export async function POST(request: NextRequest) {
     const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
       || request.headers.get("x-real-ip")?.trim() || "unknown";
     const limited = allow(`auth:${ip}`);
-    if (!limited.ok) return failure(429, "RATE_LIMITED", "操作过于频繁，请稍后重试。", limited.retryAfter);
+    if (!limited.ok) return failure(429, "RATE_LIMITED", "操作过于频繁，请稍后重试。", 60);
     return failure(401, "INVALID_CLIENT", "客户端认证失败。");
   }
   if ((request.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() !== "application/json") {
@@ -71,7 +71,7 @@ export async function POST(request: NextRequest) {
     return failure(400, "VALIDATION_FAILED", "请求内容无效。");
   }
   const limited = allow(`hub:${hubUserId}`);
-  if (!limited.ok) return failure(429, "RATE_LIMITED", "操作过于频繁，请稍后重试。", limited.retryAfter);
+  if (!limited.ok) return failure(429, "RATE_LIMITED", "操作过于频繁，请稍后重试。", 60);
   try {
     const access = await getHubEmbyAccess(hubUserId);
     return NextResponse.json(access, { headers: NO_STORE });
