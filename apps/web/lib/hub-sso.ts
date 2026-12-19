@@ -439,6 +439,30 @@ export interface HubEmbyAccess {
   hasActiveGrant: boolean;
 }
 
+export interface HubOwnerEmbyAccess {
+  serverUrl: string;
+  username: string;
+  token: string;
+}
+
+/** CN-05: resolve the Scout owner's player connection info. Never logs the token. */
+export async function getHubOwnerEmbyAccess(): Promise<HubOwnerEmbyAccess> {
+  if (!isHubSsoEnabled()) throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "HUB 登录服务尚未启用。");
+  const owner = await getFamilyStore().read(async (tx) => {
+    if (!(await hubSchemaReady(tx))) throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "巡影站主账号尚未就绪。");
+    const ownerId = await ownerAccountId(tx);
+    const row = (await tx.query("SELECT username, is_disabled FROM accounts WHERE id = $1 AND is_owner = $2", [ownerId, true]))[0] as { username?: unknown; is_disabled?: unknown } | undefined;
+    if (!row || typeof row.username !== "string") throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "巡影站主账号尚未就绪。");
+    if (row.is_disabled === true || row.is_disabled === 1 || row.is_disabled === "1") {
+      throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "巡影站主账号不可用。");
+    }
+    return { id: ownerId, username: row.username };
+  });
+  const repo = getWorkflowRepository();
+  const token = await ensureVirtualEmbyToken(repo, owner.id);
+  return { serverUrl: hubEmbyServerUrl(), username: owner.username, token };
+}
+
 /** CN-03: resolve one HUB member's player connection info. Never logs the token. */
 export async function getHubEmbyAccess(hubUserId: string): Promise<HubEmbyAccess> {
   if (!isHubSsoEnabled()) throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "HUB 登录服务尚未启用。");
