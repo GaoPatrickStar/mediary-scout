@@ -18,6 +18,7 @@ import { buildReplacementReport, buildSeasonReport, buildSeriesReport, formatRep
 import { appliedSelectionPreference } from "../selection-preference.js";
 import { classifyTransferBlock } from "./transfer-block.js";
 import { classifySearchSourceFault } from "./search-source-fault.js";
+import { clampSeasonToLayout } from "./season-layout.js";
 import type { RunAcquisitionV2WorkflowResult } from "./workflow-v2.js";
 
 /**

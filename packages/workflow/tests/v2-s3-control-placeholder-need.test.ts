@@ -30,11 +30,11 @@ const USAGE = {
   outputTokens: { total: undefined, text: undefined, reasoning: undefined },
 } as const;
 
-const SEASON_ID = "tmdb_tv_231620_s3";
-const TMDB_ID = 231620;
+const SEASON_ID = "tmdb_tv_999620_s3";
+const TMDB_ID = 999620;
 
 const title = {
-  id: "tmdb_tv_231620",
+  id: "tmdb_tv_999620",
   tmdbId: TMDB_ID,
   type: "tv",
   title: "现在就出发",
@@ -45,7 +45,7 @@ const title = {
 
 const season = {
   id: SEASON_ID,
-  mediaTitleId: "tmdb_tv_231620",
+  mediaTitleId: "tmdb_tv_999620",
   seasonNumber: 3,
   status: "active",
   qualityPreference: "4K",
@@ -188,7 +188,7 @@ describe("CN-01 control — 第 3 季 is unaffected by the S4 extras / placehold
     await repository.setAccountSetting(
       DEFAULT_ACCOUNT_ID,
       "virtual_emby_variety_extras_seasons",
-      JSON.stringify(["tmdb_tv_231620_s4"]),
+      JSON.stringify(["tmdb_tv_999620_s4"]),
     );
     await seedTmdbS3(repository);
 
@@ -255,7 +255,7 @@ describe("CN-01 control — 第 3 季 is unaffected by the S4 extras / placehold
     await repo.setAccountSetting(
       DEFAULT_ACCOUNT_ID,
       "virtual_emby_variety_extras_seasons",
-      JSON.stringify(["tmdb_tv_231620_s4"]),
+      JSON.stringify(["tmdb_tv_999620_s4"]),
     );
     await setVirtualEmbyEnabled(repo, true);
     const token = await ensureVirtualEmbyToken(repo, DEFAULT_ACCOUNT_ID);
@@ -279,7 +279,7 @@ describe("CN-01 control — 第 3 季 is unaffected by the S4 extras / placehold
       {
         method: "GET",
         pathSegments: ["Items"],
-        query: new URLSearchParams({ ParentId: "sea_tv_231620_3" }),
+        query: new URLSearchParams({ ParentId: "sea_tv_999620_3" }),
         headers: new Headers({ "X-Emby-Token": token }),
         origin: "http://192.168.1.10:3000",
       },
@@ -297,7 +297,7 @@ describe("CN-01 control — 第 3 季 is unaffected by the S4 extras / placehold
     const play = await handleVirtualEmbyRequest(
       {
         method: "GET",
-        pathSegments: ["Videos", "ep_tv_231620_3_1", "stream"],
+        pathSegments: ["Videos", "ep_tv_999620_3_1", "stream"],
         query: new URLSearchParams(),
         headers: new Headers({ "X-Emby-Token": token }),
         origin: "http://192.168.1.10:3000",

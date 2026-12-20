@@ -1,5 +1,6 @@
 import { createEpisodeStates, episodeNumberFromCode } from "./domain.js";
 import type { EpisodeState, TrackedSeason } from "./domain.js";
+import { clampSeasonToLayout } from "./acquisition-v2/season-layout.js";
 
 /**
  * Re-sync a tracked season against fresh TMDB metadata — the GUI equivalent of
@@ -26,7 +27,19 @@ export function syncSeasonAgainstMetadata(input: {
   latestAiredEpisode: number;
   totalEpisodes: number;
 }): { season: TrackedSeason; episodes: EpisodeState[]; changed: boolean } {
-  const newTotal = Math.max(input.season.totalEpisodes, input.totalEpisodes);
+  // 手写季布局（season-layout.ts）：TMDB 用占位集把综艺季撑到 47/51 集的季（现在就出发
+  // S3/S4），正片只有 20 集。布局表里的季**强制**收回到正片集数（不是 max），否则
+  // TMDB 的占位空壳会一直把 totalEpisodes 顶在 51、把 latestAiredEpisode 顶在 50，
+  // 于是一整季"缺 26 集"、永远追更中。未登记的季完全不受影响。
+  const layout = clampSeasonToLayout({
+    mediaTitleId: input.season.mediaTitleId,
+    seasonNumber: input.season.seasonNumber,
+    totalEpisodes: input.totalEpisodes,
+    latestAiredEpisode: input.latestAiredEpisode,
+  });
+  const newTotal = layout.hasOverride
+    ? layout.totalEpisodes
+    : Math.max(input.season.totalEpisodes, input.totalEpisodes);
   const highestObtained = Math.max(
     0,
     ...input.episodes
@@ -35,7 +48,7 @@ export function syncSeasonAgainstMetadata(input: {
   );
   const newLatest = Math.min(
     newTotal,
-    Math.max(input.latestAiredEpisode, Math.min(input.season.latestAiredEpisode, highestObtained)),
+    Math.max(layout.latestAiredEpisode, Math.min(input.season.latestAiredEpisode, highestObtained)),
   );
   const changed = newTotal !== input.season.totalEpisodes || newLatest !== input.season.latestAiredEpisode;
   if (!changed) {
@@ -69,10 +82,15 @@ export function syncSeasonAgainstMetadata(input: {
   });
 
   // Preserve obtained provider-ahead episodes that sit beyond the (new) total.
-  const mergedCodes = new Set(merged.map((episode) => episode.episodeCode));
-  for (const old of input.episodes) {
-    if (!mergedCodes.has(old.episodeCode) && old.obtained) {
-      merged.push(old);
+  // NOT for a layout-mapped season: its slots past `officialEpisodeCount` are
+  // placeholder padding (TMDB 把花絮/加更挂成集号), keeping them would re-inflate
+  // the season the override just clamped.
+  if (!layout.hasOverride) {
+    const mergedCodes = new Set(merged.map((episode) => episode.episodeCode));
+    for (const old of input.episodes) {
+      if (!mergedCodes.has(old.episodeCode) && old.obtained) {
+        merged.push(old);
+      }
     }
   }
 

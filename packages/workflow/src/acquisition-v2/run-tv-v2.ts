@@ -14,6 +14,7 @@ import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
 import { runAcquisitionV2Workflow, type RunAcquisitionV2WorkflowRequest } from "./workflow-v2.js";
 import { getQualityGuidance, getSearchRecipe, searchProfile } from "./search-profile.js";
 import { cleanSelectionPreferenceForPrompt } from "../selection-preference.js";
+import { clampSeasonToLayout } from "./season-layout.js";
 import type { AgentToolEvent } from "./activity.js";
 
 function defaultNowIso(): string {
@@ -93,6 +94,18 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
   // caller — TV, movie, replace, patrol — behaves identically.
   const cleanSelectionPref = cleanSelectionPreferenceForPrompt(request.selectionPreference);
   const qualityGuidance = getQualityGuidance(profile, request.qualityPreference);
+  // 手写季布局（season-layout.ts）：TMDB 用占位集把综艺季撑大（现在就出发 S3=47 / S4=51，
+  // 正片只到 E20）。把「有没有正片」这件事在进入引擎前就定死，need / 桥接 / 落库三处一致，
+  // 否则需要 8 处读侧判据一起改。未登记的季 clamp 是 no-op。
+  const seasons = request.seasons.map((season) => {
+    const layout = clampSeasonToLayout({
+      tmdbId: request.title.tmdbId,
+      seasonNumber: season.seasonNumber,
+      totalEpisodes: season.totalEpisodes,
+      latestAiredEpisode: season.latestAiredEpisode,
+    });
+    return { ...season, totalEpisodes: layout.totalEpisodes, latestAiredEpisode: layout.latestAiredEpisode };
+  });
   const v2 = await runAcquisitionV2Workflow({
     provider: request.resourceProvider,
     executor: request.storage,
@@ -105,7 +118,7 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
       tmdbId: request.title.tmdbId,
     },
     categoryParentId: request.categoryParentId,
-    seasons: request.seasons.map((season) => ({
+    seasons: seasons.map((season) => ({
       seasonNumber: season.seasonNumber,
       latestAiredEpisode: season.latestAiredEpisode,
       ...(season.placeholderEpisodes && season.placeholderEpisodes.length > 0
@@ -141,7 +154,7 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
   const bridged = bridgeV2WorkflowToResult({
     title: request.title,
     mode: request.stagingRecovery ? "staging_recovery" : request.mode,
-    seasons: request.seasons,
+    seasons,
     v2,
     workflowRunId: request.workflowRunId,
     now: request.now ?? defaultNowIso,

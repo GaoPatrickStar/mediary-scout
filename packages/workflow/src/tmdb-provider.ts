@@ -9,6 +9,7 @@ import type {
   TrackedSeason,
 } from "./domain.js";
 import { classifyMediaType } from "./media-classification.js";
+import { clampSeasonToLayout } from "./acquisition-v2/season-layout.js";
 import type { MediaSearchCandidate, MediaSearchProvider } from "./search-view.js";
 
 /** Refine a TV details record into tv/anime by genre + origin. */
@@ -474,13 +475,21 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
   }
   const titleId = `tmdb_tv_${details.id}`;
   const title = normalizeTitle(details.name);
-  const totalEpisodes = totalEpisodesForSeason(details, seasonDetails, input.seasonNumber);
-  const latestAiredEpisode = latestAiredEpisodeForSeason(
-    details,
-    seasonDetails,
-    input.seasonNumber,
-    input.now ?? new Date(),
-  );
+  // 手写季布局（season-layout.ts）：TMDB 季集数被占位集撑大时（现在就出发 S3=47 / S4=51，
+  // 真实正片只到 E20），建季就收回到正片集数，否则从第一天起就是「缺 26 集 + 永远追更中」。
+  const layout = clampSeasonToLayout({
+    tmdbId: details.id,
+    seasonNumber: input.seasonNumber,
+    totalEpisodes: totalEpisodesForSeason(details, seasonDetails, input.seasonNumber),
+    latestAiredEpisode: latestAiredEpisodeForSeason(
+      details,
+      seasonDetails,
+      input.seasonNumber,
+      input.now ?? new Date(),
+    ),
+  });
+  const totalEpisodes = layout.totalEpisodes;
+  const latestAiredEpisode = layout.latestAiredEpisode;
   const latestAiredSource: LatestAiredSource = "metadata";
 
   return {

@@ -29,11 +29,11 @@ const USAGE = {
   outputTokens: { total: undefined, text: undefined, reasoning: undefined },
 } as const;
 
-const SEASON_ID = "tmdb_tv_231620_s4";
-const TMDB_ID = 231620;
+const SEASON_ID = "tmdb_tv_999620_s4";
+const TMDB_ID = 999620;
 
 const title = {
-  id: "tmdb_tv_231620",
+  id: "tmdb_tv_999620",
   tmdbId: TMDB_ID,
   type: "tv",
   title: "现在就出发",
@@ -44,7 +44,7 @@ const title = {
 
 const season = {
   id: SEASON_ID,
-  mediaTitleId: "tmdb_tv_231620",
+  mediaTitleId: "tmdb_tv_999620",
   seasonNumber: 4,
   status: "active",
   qualityPreference: "4K",
