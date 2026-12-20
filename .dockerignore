@@ -22,5 +22,9 @@ backups
 .access-password
 docker-compose.override.yml
 **/*.bak
+**/*.bak-*
 **/*.sql.gz
 **/*.tar.gz
+# Local deploy artifacts / pre-change backups: never build-context inputs.
+# (deploy/candidate-family-share/ stays — the candidate build reads it.)
+deploy/*.patch
