@@ -57,6 +57,37 @@ echo "==> Building web at commit ${GIT_SHA}"
 # manual deploy is the only way the updater itself gets new code.
 docker compose build web updater
 
+# Route-manifest guard (CN family routes incident 2026-12-19): BUILD_COMMIT==HEAD only
+# proves the image was built from this commit, NOT that this commit still serves every
+# route the previous release served (a branch that never merged a feature line can
+# legitimately lack those routes). Snapshot the running container's Next.js route
+# manifest, compare it with the freshly built image, and abort BEFORE `up -d` if any
+# route would disappear.
+ROUTE_MANIFEST="/app/apps/web/.next/app-path-routes-manifest.json"
+ROUTES_PREV=""
+if docker compose ps --status running --services 2>/dev/null | grep -qx web; then
+  ROUTES_PREV="$(docker compose exec -T web node -e "const m=require('$ROUTE_MANIFEST'); console.log(Object.keys(m).join('\n'))" 2>/dev/null || true)"
+fi
+if [ -n "$ROUTES_PREV" ]; then
+  ROUTES_NEW="$(docker compose run --rm --no-deps -T --entrypoint node web -e "const m=require('$ROUTE_MANIFEST'); console.log(Object.keys(m).join('\n'))" 2>/dev/null || true)"
+  if [ -n "$ROUTES_NEW" ]; then
+    PREV_FILE="$(mktemp)"; NEW_FILE="$(mktemp)"
+    printf '%s\n' "$ROUTES_PREV" | sort -u > "$PREV_FILE"
+    printf '%s\n' "$ROUTES_NEW" | sort -u > "$NEW_FILE"
+    MISSING_ROUTES="$(comm -23 "$PREV_FILE" "$NEW_FILE" || true)"
+    rm -f "$PREV_FILE" "$NEW_FILE"
+    if [ -n "$MISSING_ROUTES" ]; then
+      echo "==> ERROR: 新构建缺少运行中容器已有的路由（route manifest），已中止，未切换容器："
+      printf '%s\n' "$MISSING_ROUTES" | sed 's/^/    - /'
+      echo "    请确认 HEAD 所在分支已包含全部线上功能线：git branch -a --contains $(git rev-parse HEAD)"
+      exit 1
+    fi
+    echo "==> Route manifest OK: $(printf '%s\n' "$ROUTES_NEW" | wc -l | tr -d ' ') routes, none missing vs running container."
+  else
+    echo "==> WARNING: could not read route manifest from the freshly built image; skipping route guard."
+  fi
+fi
+
 echo "==> Starting stack"
 docker compose up -d "$@"
 
