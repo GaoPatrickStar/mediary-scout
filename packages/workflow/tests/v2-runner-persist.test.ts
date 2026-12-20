@@ -5,6 +5,7 @@ import {
   runSeriesInitializationV2AndPersist,
   runType2InitializationV2AndPersist,
   runType3MonitoringV2AndPersist,
+  seasonForDrive,
 } from "../src/runner-v2.js";
 import { FakeStorageExecutor } from "../src/fakes.js";
 import { InMemoryWorkflowRepository } from "../src/repository.js";
@@ -674,5 +675,59 @@ describe("runner-v2 persist wrappers — V2 engine results persisted in the exis
     expect(result.touchedTargetDrives?.map((d) => d.storageId).sort()).toEqual(["cs_115", "cs_uc"]);
     // …yet no earlier copy was re-recorded under this run.
     expect(await repository.listEpisodeCopies(season3.id)).toEqual(copiesBefore);
+  });
+});
+
+describe("seasonForDrive — a drive's row never stores another drive's directory id", () => {
+  const base: TrackedSeason = {
+    id: "tmdb_tv_257161_s2",
+    mediaTitleId: "tmdb_tv_257161",
+    seasonNumber: 2,
+    status: "active",
+    qualityPreference: "4K",
+    storageDirectoryId: "quark_hex_dir_s2",
+    totalEpisodes: 23,
+    latestAiredEpisode: 23,
+    latestAiredSource: "metadata",
+  };
+
+  const touched = [
+    {
+      storageId: "cs_quark",
+      provider: "quark",
+      label: "夸克网盘",
+      executor: new FakeStorageExecutor(),
+      directoryIds: ["quark_hex_dir_s2"],
+      seasonDirectoryIds: { 2: "quark_hex_dir_s2" },
+    },
+    {
+      storageId: "cs_pan123",
+      provider: "pan123",
+      label: "123网盘",
+      executor: new FakeStorageExecutor(),
+      directoryIds: ["56805965"],
+      seasonDirectoryIds: { 2: "56805965" },
+    },
+  ];
+
+  it("uses THIS drive's own season directory id", () => {
+    // The bridged season carries the first-touched drive's id (Quark hex).
+    expect(seasonForDrive(base, "cs_pan123", touched).storageDirectoryId).toBe("56805965");
+    expect(seasonForDrive(base, "cs_quark", touched).storageDirectoryId).toBe("quark_hex_dir_s2");
+  });
+
+  it("leaves the season untouched when the drive was not touched or no storage is given", () => {
+    expect(seasonForDrive(base, "cs_other", touched)).toBe(base);
+    expect(seasonForDrive(base, null, touched)).toBe(base);
+    expect(seasonForDrive(base, "cs_pan123", undefined)).toBe(base);
+  });
+
+  it("falls back to the movie directory id for a movie anchor season", () => {
+    const movie: TrackedSeason = { ...base, id: "tmdb_movie_1245103_movie", seasonNumber: 1, storageDirectoryId: "quark_hex" };
+    const movieTouched = [
+      { storageId: "cs_quark", provider: "quark", label: "夸克网盘", executor: new FakeStorageExecutor(), directoryIds: ["quark_hex"], seasonDirectoryIds: {} },
+      { storageId: "cs_pan123", provider: "pan123", label: "123网盘", executor: new FakeStorageExecutor(), directoryIds: ["55139176"], seasonDirectoryIds: {} },
+    ];
+    expect(seasonForDrive(movie, "cs_pan123", movieTouched).storageDirectoryId).toBe("55139176");
   });
 });

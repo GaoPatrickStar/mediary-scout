@@ -848,6 +848,23 @@ async function recordTouchedSeasonCopies(input: {
   return copies;
 }
 
+/** The season/movie directory id that belongs to THIS drive — used at every
+ *  saveWorkflowRunSnapshot so a drive's tracking row never stores another drive's
+ *  directory id (see seasonDirectoryIdForDrive). */
+export function seasonForDrive(
+  season: TrackedSeason,
+  storageId: string | null | undefined,
+  touchedTargetDrives: BridgedV2Result["touchedTargetDrives"],
+): TrackedSeason {
+  if (!storageId) return season;
+  const drive = touchedTargetDrives?.find((d) => d.storageId === storageId);
+  if (!drive) return season;
+  const dirId =
+    drive.seasonDirectoryIds[season.seasonNumber] ?? drive.directoryIds[0] ?? undefined;
+  if (!dirId || dirId === season.storageDirectoryId) return season;
+  return { ...season, storageDirectoryId: dirId };
+}
+
 function appendMultiDriveBreakdownToNotifications(
   notifications: readonly NotificationEvent[],
   touchedTargetDrives: BridgedV2Result["touchedTargetDrives"],
@@ -1022,7 +1039,7 @@ async function persistSingleSeason(input: {
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
     title: input.title,
-    season: seasonResult.season,
+    season: seasonForDrive(seasonResult.season, input.connectedStorageId, input.bridged.touchedTargetDrives),
     workflowRun: {
       id: input.workflowRun.id,
       kind: input.kind,
@@ -1343,7 +1360,7 @@ export async function runSeriesInitializationV2AndPersist(
       ...(input.accountId ? { accountId: input.accountId } : {}),
       ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
       title: input.title,
-      season: seasonResult.season,
+      season: seasonForDrive(seasonResult.season, input.connectedStorageId, bridged.touchedTargetDrives),
       workflowRun: {
         id: seasonRunId,
         kind: "type1_package_init",
@@ -1494,7 +1511,7 @@ export async function runReplaceRequestV2AndPersist(
     await input.repository.saveWorkflowRunSnapshot({
       ...owner,
       title: input.title,
-      season: seasonResult.season,
+      season: seasonForDrive(seasonResult.season, input.connectedStorageId, bridged.touchedTargetDrives),
       workflowRun: {
         id: runId,
         kind: "replace_request",
@@ -1564,7 +1581,7 @@ export async function runReplaceRequestV2AndPersist(
     (run, notifications) => ({
       ...owner,
       title: input.title,
-      season: lock.season,
+      season: seasonForDrive(lock.season, input.connectedStorageId, bridged.touchedTargetDrives),
       workflowRun: {
         ...run,
         id: input.workflowRun.id,
@@ -1655,7 +1672,7 @@ export async function runStagingRecoveryV2AndPersist(
     await input.repository.saveWorkflowRunSnapshot({
       ...owner,
       title: input.title,
-      season: seasonResult.season,
+      season: seasonForDrive(seasonResult.season, input.connectedStorageId, bridged.touchedTargetDrives),
       workflowRun: {
         id: runId,
         kind: "staging_recovery",
@@ -1688,7 +1705,7 @@ export async function runStagingRecoveryV2AndPersist(
   await input.repository.saveWorkflowRunSnapshot({
     ...owner,
     title: input.title,
-    season: lock.season,
+    season: seasonForDrive(lock.season, input.connectedStorageId, bridged.touchedTargetDrives),
     workflowRun: {
       id: input.workflowRun.id,
       kind: "staging_recovery",
@@ -2005,7 +2022,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
           accountId,
           connectedStorageId: fallbackStorageId,
           title: input.title,
-          season: result.season,
+          season: seasonForDrive(result.season, fallbackStorageId, result.touchedTargetDrives),
           workflowRun: {
             id: sideRunId,
             kind: input.userRequest ? "replace_request" : "movie_init",
@@ -2107,7 +2124,7 @@ export async function runMovieAcquisitionV2AndPersist(input: {
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
     title: input.title,
-    season: result.season,
+    season: seasonForDrive(result.season, input.connectedStorageId, result.touchedTargetDrives),
     workflowRun: {
       ...run,
       id: input.workflowRun.id,
