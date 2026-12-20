@@ -303,6 +303,39 @@ function progressAndTraceSink(input: {
   );
 }
 
+/** 整季连续编号（网盘常见的 `S01E24` 放在 Season 02 目录里）：只有当前面所有季的
+ *  集数都已知、文件名里的集号减去「前几季总集数」后落在本季范围内时才认。真正串季
+ *  的文件（S01E05 被误放进 Season 02）减去偏移是负数，仍然返回 null。 */
+function continuousNumberCode(
+  namedSeason: string,
+  namedEpisode: string,
+  seasonNumber: number,
+  seasonPrefix: string,
+  priorSeasons?: readonly { seasonNumber: number; episodeCount: number }[],
+  officialEpisodes?: readonly OfficialEpisodeTitle[],
+): string | null {
+  if (!priorSeasons || priorSeasons.length === 0) return null;
+  const namedSeasonNumber = Number(namedSeason);
+  // 只有「文件名说是更早的季」才可能是连号；写成更后面的季仍然算串季。
+  if (!Number.isFinite(namedSeasonNumber) || namedSeasonNumber >= seasonNumber) return null;
+  let offset = 0;
+  for (let s = 1; s < seasonNumber; s += 1) {
+    const covered = priorSeasons.find((p) => p.seasonNumber === s);
+    if (!covered || !Number.isFinite(covered.episodeCount) || covered.episodeCount <= 0) return null;
+    offset += covered.episodeCount;
+  }
+  const raw = Number(namedEpisode);
+  if (!Number.isFinite(raw)) return null;
+  const epNum = raw - offset;
+  if (epNum < 1) return null;
+  const upperBound =
+    officialEpisodes && officialEpisodes.length > 0
+      ? Math.max(...officialEpisodes.map((e) => e.episodeNumber))
+      : 99;
+  if (epNum > upperBound) return null;
+  return `${seasonPrefix}E${String(epNum).padStart(2, "0")}`;
+}
+
 /** Infer an episode code for a file already placed inside a known `Season NN`
  *  directory when `episodeCodeFromFileName` returned null (e.g. `1.mp4`..`8.mp4`
  *  or `EP03.mkv`). Used ONLY for attributing already-marked `obtainedEpisodes` to
@@ -313,6 +346,10 @@ export function inferSeasonFileEpisodeCode(
   seasonNumber: number,
   explicitCode: string | null,
   officialEpisodes?: readonly OfficialEpisodeTitle[],
+  /** Seasons before this one (their official episode counts) — lets a file named
+   *  with a CONTINUOUS whole-show number (`S01E24` sitting in a Season 02 folder)
+   *  be read as S02E01 instead of being thrown away as misfiled. */
+  priorSeasons?: readonly { seasonNumber: number; episodeCount: number }[],
 ): string | null {
   const seasonPrefix = `S${String(seasonNumber).padStart(2, "0")}`;
   // The file sits in this season's directory. The parser reports a season-less name
@@ -324,7 +361,20 @@ export function inferSeasonFileEpisodeCode(
     // Filenames may use E001 while inventory uses E01; both identify the same episode.
     const normalizedEp = `${seasonPrefix}E${String(Number(parts[2])).padStart(2, "0")}`;
     if (Number(parts[1]) === seasonNumber) return normalizedEp;
-    return fileName === undefined || /[Ss]\d{1,2}[Ee]\d/.test(fileName) ? null : normalizedEp;
+    if (fileName === undefined) return null;
+    if (!/[Ss]\d{1,2}[Ee]\d/.test(fileName)) return normalizedEp;
+    // 整季连续编号: 网盘上这一季的文件常按整部剧连号命名（Season 02 目录里是
+    // `S01E24`–`S01E44`）——把它们当「串季」丢掉，整季就变成一堆没有文件指针的
+    // 空壳 episode_copies，Emby 会直接不显示这一季。只有当集号落在「前几季总集数」
+    // 之后、且减去偏移后落在本季范围内时才认作连号，否则仍判串季。
+    return continuousNumberCode(
+      parts[1]!,
+      parts[2]!,
+      seasonNumber,
+      seasonPrefix,
+      priorSeasons,
+      officialEpisodes,
+    );
   };
   if (explicitCode) return inThisSeason(explicitCode);
   // Variety split parts (`第3期上`) and extra cuts (`第7期加更`, `第5期花絮特辑`) only
@@ -335,6 +385,11 @@ export function inferSeasonFileEpisodeCode(
   if (varietyTag && (varietyTag.part !== null || varietyTag.extra !== null)) {
     return varietyEpisodeCodeFromOfficialTitles(fileName, seasonNumber, officialEpisodes);
   }
+  // A file name that spells its own season (`Show.S01E24.mkv`) is checked the same way
+  // as an explicit code — so a 整季连续编号 name inside a later season's folder is read
+  // through continuousNumberCode instead of being dropped.
+  const namedCode = episodeCodeFromFileName(fileName ?? "");
+  if (namedCode) return inThisSeason(namedCode);
   return seasonEpisodeCodeFromFileName(fileName, seasonNumber);
 }
 
@@ -380,6 +435,7 @@ async function scanTouchedSeasonDrives(
   touched: NonNullable<BridgedV2Result["touchedTargetDrives"]>,
   seasonNumber: number,
   officialEpisodes?: readonly OfficialEpisodeTitle[],
+  priorSeasons?: readonly { seasonNumber: number; episodeCount: number }[],
 ): Promise<TouchedSeasonDriveScan[]> {
   const results = await Promise.all(
     touched.map(async (drive): Promise<TouchedSeasonDriveScan | null> => {
@@ -394,7 +450,13 @@ async function scanTouchedSeasonDrives(
       const byEp = new Map<string, { fileIds: string[]; sizeBytes: number; fileNames: string[] }>();
       let unmappedFileCount = 0;
       for (const vf of videoFiles) {
-        const code = inferSeasonFileEpisodeCode(vf.name, seasonNumber, vf.episodeCode, officialEpisodes);
+        const code = inferSeasonFileEpisodeCode(
+          vf.name,
+          seasonNumber,
+          vf.episodeCode,
+          officialEpisodes,
+          priorSeasons,
+        );
         if (!code) {
           // Only a name that says nothing counts; a misfiled episode of another season
           // says plenty and must not draw the fallback to its drive.
@@ -438,18 +500,48 @@ async function loadOfficialSeasonEpisodes(input: {
   }
 }
 
+/** Official episode COUNT of every season before `seasonNumber` (from the same persisted
+ *  TMDB enrichment cache). Needed to read 整季连续编号 file names: a `S01E24` sitting in
+ *  a Season 02 folder is this season's E01 when season 1 officially has 23 episodes. */
+async function loadPriorSeasonEpisodeCounts(input: {
+  repository: WorkflowRepository;
+  title: MediaTitle;
+  seasonNumber: number;
+}): Promise<{ seasonNumber: number; episodeCount: number }[] | undefined> {
+  if (input.title.type === "movie" || !input.repository.listTmdbEnrichments) return undefined;
+  if (input.seasonNumber <= 1) return undefined;
+  try {
+    const rows = await input.repository.listTmdbEnrichments([
+      { tmdbKind: tmdbKindForMediaType(input.title.type), tmdbId: input.title.tmdbId },
+    ]);
+    const counts: { seasonNumber: number; episodeCount: number }[] = [];
+    for (const row of rows) {
+      if (row.tmdbKind !== "tv" || row.tmdbId !== input.title.tmdbId) continue;
+      if (row.seasonNumber < 1 || row.seasonNumber >= input.seasonNumber) continue;
+      const episodes = "seasonData" in row ? row.seasonData?.episodes : undefined;
+      if (!episodes || episodes.length === 0) continue;
+      counts.push({ seasonNumber: row.seasonNumber, episodeCount: episodes.length });
+    }
+    return counts.length > 0 ? counts.sort((a, b) => a.seasonNumber - b.seasonNumber) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function createLazySeasonScans(
   touched: BridgedV2Result["touchedTargetDrives"],
   seasonNumber: number,
   loadOfficialEpisodes?: () => Promise<OfficialEpisodeTitle[] | undefined>,
+  loadPriorSeasons?: () => Promise<{ seasonNumber: number; episodeCount: number }[] | undefined>,
 ): () => Promise<TouchedSeasonDriveScan[]> {
   let promise: Promise<TouchedSeasonDriveScan[]> | undefined;
   return () => {
     promise ??= (async () => {
-      const official = loadOfficialEpisodes
-        ? await loadOfficialEpisodes().catch(() => undefined)
-        : undefined;
-      return scanTouchedSeasonDrives(touched ?? [], seasonNumber, official);
+      const [official, priorSeasons] = await Promise.all([
+        loadOfficialEpisodes ? loadOfficialEpisodes().catch(() => undefined) : Promise.resolve(undefined),
+        loadPriorSeasons ? loadPriorSeasons().catch(() => undefined) : Promise.resolve(undefined),
+      ]);
+      return scanTouchedSeasonDrives(touched ?? [], seasonNumber, official, priorSeasons);
     })();
     return promise;
   };
@@ -833,6 +925,12 @@ async function persistSingleSeason(input: {
         title: input.title,
         seasonNumber: seasonResult.season.seasonNumber,
       }),
+    () =>
+      loadPriorSeasonEpisodeCounts({
+        repository: input.repository,
+        title: input.title,
+        seasonNumber: seasonResult.season.seasonNumber,
+      }),
   );
   const primaryEpisodes = await resolvePrimaryDriveSeasonEpisodes({
     repository: input.repository,
@@ -1205,6 +1303,12 @@ export async function runSeriesInitializationV2AndPersist(
           title: input.title,
           seasonNumber: seasonResult.season.seasonNumber,
         }),
+      () =>
+        loadPriorSeasonEpisodeCounts({
+          repository: input.repository,
+          title: input.title,
+          seasonNumber: seasonResult.season.seasonNumber,
+        }),
     );
     const primaryEpisodes = await resolvePrimaryDriveSeasonEpisodes({
       repository: input.repository,
@@ -1367,6 +1471,12 @@ export async function runReplaceRequestV2AndPersist(
       seasonResult.season.seasonNumber,
       () =>
         loadOfficialSeasonEpisodes({
+          repository: input.repository,
+          title: input.title,
+          seasonNumber: seasonResult.season.seasonNumber,
+        }),
+      () =>
+        loadPriorSeasonEpisodeCounts({
           repository: input.repository,
           title: input.title,
           seasonNumber: seasonResult.season.seasonNumber,

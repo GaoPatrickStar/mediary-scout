@@ -48,6 +48,31 @@ describe("inferSeasonFileEpisodeCode — attribution-only reading of a file name
   ] as const)("in Season 02: %s (executor read %s) → %s", (name, explicit, expected) => {
     expect(inferSeasonFileEpisodeCode(name, 2, explicit)).toBe(expected);
   });
+
+  it.each([
+    // 整季连续编号: 喜人奇妙夜 S2 目录里的文件叫 S01E24…S01E44（S1 官方 23 集）。
+    // 没有前几季集数时一律判串季；给了 priorSeasons 才按偏移读成本季 E01。
+    ["喜人奇妙夜.S01E24.mkv", 2, undefined, null],
+    ["喜人奇妙夜.S01E24.mkv", 2, [{ seasonNumber: 1, episodeCount: 23 }], "S02E01"],
+    ["喜人奇妙夜.S01E44.mkv", 2, [{ seasonNumber: 1, episodeCount: 23 }], "S02E21"],
+    ["喜人奇妙夜.S01E47.mkv", 3, [
+      { seasonNumber: 1, episodeCount: 23 },
+      { seasonNumber: 2, episodeCount: 23 },
+    ], "S03E01"],
+    // 真正串季（集号 ≤ 前几季总集数）仍然不认。
+    ["Show.S01E05.mkv", 2, [{ seasonNumber: 1, episodeCount: 23 }], null],
+    // 写成同一季还是照旧。
+    ["Show.S02E07.mkv", 2, [{ seasonNumber: 1, episodeCount: 23 }], "S02E07"],
+    // 前几季集数缺失（例如 S1 没有 enrichment）时不猜。
+    ["Show.S01E24.mkv", 3, [{ seasonNumber: 1, episodeCount: 23 }], null],
+  ] as const)(
+    "整季连续编号: %s in S%s (prior %s) → %s",
+    (name, seasonNumber, prior, expected) => {
+      expect(
+        inferSeasonFileEpisodeCode(name as string, seasonNumber as number, null, undefined, prior as never),
+      ).toBe(expected);
+    },
+  );
 });
 
 const tvTitle = { id: "tmdb_tv_297253", tmdbId: 297253, type: "tv", title: "伟大的长征", year: 2026, aliases: [] } as unknown as MediaTitle;

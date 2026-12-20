@@ -274,11 +274,54 @@ async function loadOfficialEpisodesBySeason(
   return out;
 }
 
+/** Official episode COUNT of every season before `seasonNumber`, keyed
+ *  `tmdbId::seasonNumber`. Lets a 整季连续编号 file name (`S01E24` in a Season 02
+ *  folder) be read as this season's E01 instead of being dropped as misfiled. */
+async function loadPriorSeasonCountsBySeason(
+  repository: WorkflowRepository,
+  candidates: readonly CandidateSeason[],
+): Promise<Map<string, { seasonNumber: number; episodeCount: number }[]>> {
+  const out = new Map<string, { seasonNumber: number; episodeCount: number }[]>();
+  if (!repository.listTmdbEnrichments) return out;
+  const keys = new Map<string, { tmdbKind: ReturnType<typeof tmdbKindForMediaType>; tmdbId: number }>();
+  for (const c of candidates) {
+    if (c.state.title.type === "movie" || c.state.season.seasonNumber <= 1) continue;
+    keys.set(`${c.state.title.type}::${c.state.title.tmdbId}`, {
+      tmdbKind: tmdbKindForMediaType(c.state.title.type),
+      tmdbId: c.state.title.tmdbId,
+    });
+  }
+  if (keys.size === 0) return out;
+  const rows = await repository.listTmdbEnrichments([...keys.values()]).catch(() => []);
+  const countsByTmdbId = new Map<number, { seasonNumber: number; episodeCount: number }[]>();
+  for (const row of rows) {
+    if (row.tmdbKind !== "tv" || row.seasonNumber < 1) continue;
+    const episodes = "seasonData" in row ? row.seasonData?.episodes : undefined;
+    if (!episodes || episodes.length === 0) continue;
+    const list = countsByTmdbId.get(row.tmdbId) ?? [];
+    list.push({ seasonNumber: row.seasonNumber, episodeCount: episodes.length });
+    countsByTmdbId.set(row.tmdbId, list);
+  }
+  for (const c of candidates) {
+    if (c.state.title.type === "movie" || c.state.season.seasonNumber <= 1) continue;
+    const all = countsByTmdbId.get(c.state.title.tmdbId);
+    if (!all) continue;
+    const prior = all
+      .filter((p) => p.seasonNumber < c.state.season.seasonNumber)
+      .sort((a, b) => a.seasonNumber - b.seasonNumber);
+    if (prior.length > 0) {
+      out.set(`${c.state.title.tmdbId}::${c.state.season.seasonNumber}`, prior);
+    }
+  }
+  return out;
+}
+
 function buildCopiesFromDirectoryListing(
   candidate: CandidateSeason,
   videoFiles: readonly { id: string; name?: string; sizeBytes: number; episodeCode: string | null }[],
   nowIso: string,
   officialEpisodes?: readonly OfficialEpisodeTitle[],
+  priorSeasons?: readonly { seasonNumber: number; episodeCount: number }[],
 ): EpisodeCopy[] {
   if (videoFiles.length === 0) return [];
   const { state, storage, existingCodes, pointerlessCodes } = candidate;
@@ -325,7 +368,13 @@ function buildCopiesFromDirectoryListing(
       officialCode ??
       (isExtraOrTrailerFileName(vf.name)
         ? null
-        : inferSeasonFileEpisodeCode(vf.name, state.season.seasonNumber, vf.episodeCode, officialEpisodes));
+        : inferSeasonFileEpisodeCode(
+            vf.name,
+            state.season.seasonNumber,
+            vf.episodeCode,
+            officialEpisodes,
+            priorSeasons,
+          ));
     if (!code) continue;
     if (!obtainedCodes.has(code)) continue;
     // A row that already HAS pointers is final; a pointer-less row is repairable, so
@@ -406,6 +455,7 @@ export async function backfillVirtualEmbyCopies(input: {
   const perDriveDelayMs = input.perDriveDelayMs ?? DEFAULT_PER_DRIVE_DELAY_MS;
   const candidates = await loadCandidateSeasons(input.repository, input.accountId);
   const officialBySeason = await loadOfficialEpisodesBySeason(input.repository, candidates);
+  const priorBySeason = await loadPriorSeasonCountsBySeason(input.repository, candidates);
 
   const progress: VirtualEmbyBackfillProgress = {
     totalSeasons: candidates.length,
@@ -491,6 +541,7 @@ export async function backfillVirtualEmbyCopies(input: {
             videoFiles,
             nowIso,
             officialBySeason.get(`${candidate.state.title.tmdbId}::${candidate.state.season.seasonNumber}`),
+            priorBySeason.get(`${candidate.state.title.tmdbId}::${candidate.state.season.seasonNumber}`),
           );
           if (newCopies.length > 0) {
             // Two disjoint repairs: rows that did not exist yet are inserted; rows that
