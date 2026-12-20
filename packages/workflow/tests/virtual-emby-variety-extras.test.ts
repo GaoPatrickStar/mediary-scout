@@ -257,6 +257,12 @@ describe("CN-01 S4 variety extras — simulated acceptance", () => {
     expect(names.filter((n) => n.startsWith("还有加更｜"))).toHaveLength(6);
     expect(names.filter((n) => n.startsWith("花絮特辑｜"))).toHaveLength(1);
 
+    // 正片 和 附加 在同一个列表里，用前缀区分：正片｜第1期上… vs 加更｜第01期。
+    const officialNames = official.map((i) => i.Name);
+    expect(officialNames.every((n) => n.startsWith("正片｜"))).toBe(true);
+    // The TMDB/fallback title follows the prefix (this fixture has no TMDB names for E01).
+    expect(officialNames.some((n) => n.length > 3)).toBe(true);
+
     // Refresh twice → identical ids (no duplicate entries).
     const again = await listSeasonEpisodes(repo, ctx, token);
     expect(again.map((i) => i.Id)).toEqual(items.map((i) => i.Id));

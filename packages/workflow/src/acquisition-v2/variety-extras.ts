@@ -252,3 +252,40 @@ export function summarizeVarietyExtras(entries: readonly VarietyExtraEntry[]): R
   for (const entry of entries) out[entry.kind] += 1;
   return out;
 }
+
+/** 附加内容的显示标签："加更｜第05期" / "花絮特辑｜第07期" / "先导片｜上"。
+ *  仅显示用，绝不是 TMDB 集号。Emby 目录和巡影网页共用同一套标签。 */
+export function varietyExtraDisplayLabel(entry: Pick<VarietyExtraEntry, "kind" | "issue" | "part">): string {
+  const issue = entry.issue === null ? "" : `第${String(entry.issue).padStart(2, "0")}期`;
+  switch (entry.kind) {
+    case "trailer":
+      return `先导片｜${entry.part ?? ""}`;
+    case "bonus":
+      return `加更｜${issue}`;
+    case "extra_bonus":
+      return `还有加更｜${issue}`;
+    case "bts":
+      return `花絮特辑｜${issue}`;
+    case "special":
+      return issue ? `特别加更｜${issue}` : "特别加更";
+  }
+}
+
+/** 附加内容的显示序号（>= 1000），稳定且永不冒充官方集号；
+ *  同时是该项播放进度的 key。 */
+export function varietyExtraDisplayNumber(entry: Pick<VarietyExtraEntry, "kind" | "issue" | "part">): number {
+  const issue = entry.issue ?? 0;
+  const offset =
+    entry.kind === "trailer"
+      ? entry.part === "下"
+        ? 2
+        : 1
+      : entry.kind === "bonus"
+        ? 1
+        : entry.kind === "extra_bonus"
+          ? 2
+          : entry.kind === "bts"
+            ? 3
+            : 4;
+  return 1000 + issue * 10 + offset;
+}

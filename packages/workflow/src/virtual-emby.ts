@@ -56,6 +56,8 @@ import {
   VARIETY_EXTRAS_SEASONS_SETTING_KEY,
   buildVarietyExtrasIndex,
   parseVarietySeasonKeys,
+  varietyExtraDisplayLabel,
+  varietyExtraDisplayNumber,
   varietySeasonKey,
   type VarietyExtraEntry,
   type VarietyExtraFile,
@@ -979,41 +981,8 @@ function sortPlayableCopies(
  *  the season. Default OFF — every other season keeps the original list and need logic. */
 // (shared constant lives in acquisition-v2/variety-extras.ts)
 
-/** Display label for an extra ("加更｜第05期" …). Display only — never a TMDB code. */
-function varietyExtraDisplayLabel(entry: VarietyExtraEntry): string {
-  const issue = entry.issue === null ? "" : `第${String(entry.issue).padStart(2, "0")}期`;
-  switch (entry.kind) {
-    case "trailer":
-      return `先导片｜${entry.part ?? ""}`;
-    case "bonus":
-      return `加更｜${issue}`;
-    case "extra_bonus":
-      return `还有加更｜${issue}`;
-    case "bts":
-      return `花絮特辑｜${issue}`;
-    case "special":
-      return issue ? `特别加更｜${issue}` : "特别加更";
-  }
-}
-
-/** Display-only ordering number (>= 1000). Stable per (issue, kind, part), never an
- *  official episode number, and doubles as the playback-progress key for that extra. */
-function varietyExtraDisplayNumber(entry: VarietyExtraEntry): number {
-  const issue = entry.issue ?? 0;
-  const offset =
-    entry.kind === "trailer"
-      ? entry.part === "下"
-        ? 2
-        : 1
-      : entry.kind === "bonus"
-        ? 1
-        : entry.kind === "extra_bonus"
-          ? 2
-          : entry.kind === "bts"
-            ? 3
-            : 4;
-  return 1000 + issue * 10 + offset;
-}
+/** Display label / ordering number for an extra — shared with the web page, see
+ *  acquisition-v2/variety-extras.ts (varietyExtraDisplayLabel / varietyExtraDisplayNumber). */
 
 interface ResolvedVarietyExtra {
   entry: VarietyExtraEntry;
@@ -1320,6 +1289,11 @@ export async function loadAccountCatalog(
         enrichmentByKey.get(
           tmdbEnrichmentCacheKey({ tmdbKind: "tv", tmdbId: title.tmdbId, seasonNumber }),
         )?.seasonData ?? null;
+      // Seasons opted in to variety-extras handling list 加更/花絮/先导片 as separate items
+      // in the SAME list as the official episodes. Prefix the official ones with 正片｜ so a
+      // mixed list reads 正片｜第1期上… next to 加更｜第01期 instead of two bare titles.
+      const seasonSwitchKey = varietySeasonKey(mediaType, title.tmdbId, seasonNumber);
+      const officialEpisodePrefix = varietyExtrasSwitch.has(seasonSwitchKey) ? "正片｜" : "";
       const enrichedEpByNum = new Map(
         (seasonEnrichment?.episodes ?? []).map((ep) => [ep.episodeNumber, ep]),
       );
@@ -1377,7 +1351,7 @@ export async function loadAccountCatalog(
           seasonNumber,
           episodeNumber: epNum,
           episodeCode: code,
-          name: epEnrich?.name || fallbackEpName,
+          name: `${officialEpisodePrefix}${epEnrich?.name || fallbackEpName}`,
           overview: epEnrich?.overview || null,
           airDate: epEnrich?.airDate ?? meta?.airDate ?? null,
           runtimeMinutes: epEnrich?.runtimeMinutes ?? seriesEnrichment?.runtimeMinutes ?? null,
@@ -1396,7 +1370,6 @@ export async function loadAccountCatalog(
       // Variety extras (per-season switch): 加更 / 还有加更 / 花絮特辑 / 先导片 become
       // independent playable items inside the season, with a display-only ordering number
       // (>= 1000) and never a TMDB episode number.
-      const seasonSwitchKey = varietySeasonKey(mediaType, title.tmdbId, seasonNumber);
       if (varietyExtrasSwitch.has(seasonSwitchKey) && options?.listDirectoryTree) {
         const excludeFileIds = new Set<string>();
         for (const st of seasonStates) {
