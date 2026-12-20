@@ -48,6 +48,24 @@ git pull --ff-only
 
 GIT_SHA="$(git rev-parse HEAD)"
 export GIT_SHA
+
+# Worktree hygiene gate (2026-12-20): the image is built from the working tree (`COPY . .`),
+# so any uncommitted or untracked file under apps/ or packages/ would be baked into the
+# release image. Fail BEFORE building; DEPLOY_ALLOW_DIRTY=1 overrides (warns, continues)
+# so an emergency hotfix can never be locked out by this gate.
+DIRTY_WORKTREE="$(git status --porcelain -- apps packages || true)"
+if [ -n "$DIRTY_WORKTREE" ]; then
+  if [ "${DEPLOY_ALLOW_DIRTY:-0}" = "1" ]; then
+    echo "==> WARNING: 工作树不干净（DEPLOY_ALLOW_DIRTY=1，继续构建）："
+    printf '%s\n' "$DIRTY_WORKTREE" | sed 's/^/    /'
+  else
+    echo "==> ERROR: 工作树不干净，构建会把未提交文件打进镜像，已中止："
+    printf '%s\n' "$DIRTY_WORKTREE" | sed 's/^/    /'
+    echo "    请先提交或移走这些改动（独立分支 / git stash -u），或显式设置 DEPLOY_ALLOW_DIRTY=1 跳过本检查。"
+    exit 1
+  fi
+fi
+
 echo "==> Building web at commit ${GIT_SHA}"
 # compose reads build.args GIT_SHA=${GIT_SHA} from the exported env above — no need to
 # pass --build-arg. No --no-cache either: the GIT_SHA cache-bust already forces the
