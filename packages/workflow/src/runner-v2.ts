@@ -58,6 +58,9 @@ import {
   rangeProbePlayable,
   runSeasonDriveReturnWiring,
 } from "./acquisition-v2/drive-return-wiring.js";
+import { MAX_EXTRA_PRIMARY_TRANSFERS_PER_SEASON } from "./acquisition-v2/drive-return.js";
+import { primaryUpgradeEnabled } from "./acquisition-v2/upgrade-executor.js";
+import { runSeasonPrimaryUpgradeWiring } from "./acquisition-v2/upgrade-wiring.js";
 import {
   createLocalSubtitleLandingPort,
   type LocalSubtitleLandingPort,
@@ -925,6 +928,29 @@ async function persistSingleSeason(input: {
     replaceInProgress: input.bridged.replacement !== undefined,
   }).catch(() => null);
   const returnEvents = returnResult?.auditEvents ?? [];
+  // CN-03 v1.3: 用户已授权「开启实际升级」——把本轮 allow_upgrade 决策落成真实主盘升级。
+  // 与 CN-02 回归共享「每季每轮最多 1 次额外转存」上限（不叠加）；开关
+  // MEDIARY_SCOUT_PRIMARY_UPGRADE=0 可立即回退成只审计。逐集失败隔离，旧文件不删。
+  let upgradeEvents: AuditEvent[] = [];
+  if (primaryUpgradeEnabled()) {
+    const usedByReturn = returnResult?.plan.extraTransfersUsed ?? 0;
+    const remaining = Math.max(0, MAX_EXTRA_PRIMARY_TRANSFERS_PER_SEASON - usedByReturn);
+    if (remaining > 0) {
+      const upgradeRun = await runSeasonPrimaryUpgradeWiring({
+        season: seasonResult.season,
+        runId: input.workflowRun.id,
+        now: () => input.workflowRun.finishedAt ?? input.workflowRun.startedAt,
+        primaryStorageId: provenancePrimary,
+        ...(input.drives === undefined ? {} : { drives: input.drives }),
+        repository: input.repository,
+        resourceSnapshots: input.bridged.resourceSnapshots,
+        runAuditEvents: input.bridged.auditEvents,
+        probePlayable: ({ url }: { url: string }) => rangeProbePlayable({ url }),
+        ...(protectedEpisodes === undefined ? {} : { protectedEpisodes }),
+      }).catch(() => null);
+      upgradeEvents = upgradeRun?.auditEvents ?? [];
+    }
+  }
   await input.repository.saveWorkflowRunSnapshot({
     ...(input.accountId ? { accountId: input.accountId } : {}),
     ...(input.connectedStorageId !== undefined ? { connectedStorageId: input.connectedStorageId } : {}),
@@ -937,7 +963,7 @@ async function persistSingleSeason(input: {
       trackedSeasonId: seasonResult.season.id,
       startedAt: input.workflowRun.startedAt,
       finishedAt: input.workflowRun.finishedAt,
-      auditEvents: [...input.bridged.auditEvents, ...backfillEvents, ...returnEvents],
+      auditEvents: [...input.bridged.auditEvents, ...backfillEvents, ...returnEvents, ...upgradeEvents],
     },
     episodes: primaryEpisodes,
     resourceSnapshots: input.bridged.resourceSnapshots,
