@@ -487,3 +487,93 @@ export async function getHubEmbyAccess(hubUserId: string): Promise<HubEmbyAccess
   });
   return { serverUrl: hubEmbyServerUrl(), username: account.username, token, hasActiveGrant };
 }
+
+export interface HubFamilyStorageView {
+  id: string;
+  provider: string;
+  label: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface HubFamilyGrantView {
+  grantId: string;
+  storageId: string;
+  memberId: string;
+  hubUserId: string | null;
+  memberUsername: string;
+  grantState: "active" | "revoked";
+  grantVersion: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HubFamilyGrantsSnapshot {
+  storages: HubFamilyStorageView[];
+  grants: HubFamilyGrantView[];
+}
+
+export async function resolveHubOwnerAccountId(): Promise<string> {
+  if (!isHubSsoEnabled()) throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "HUB 登录服务尚未启用。");
+  return getFamilyStore().read(async (tx) => {
+    if (!(await hubSchemaReady(tx))) throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "巡影站主账号尚未就绪。");
+    const ownerId = await ownerAccountId(tx);
+    const row = (await tx.query("SELECT id, is_disabled FROM accounts WHERE id = $1 AND is_owner = $2", [ownerId, true]))[0] as { id?: unknown; is_disabled?: unknown } | undefined;
+    if (!row || typeof row.id !== "string") throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "巡影站主账号尚未就绪。");
+    if (row.is_disabled === true || row.is_disabled === 1 || row.is_disabled === "1") {
+      throw new HubSsoError(503, "HUB_UNAVAILABLE", "unavailable", "巡影站主账号不可用。");
+    }
+    return ownerId;
+  });
+}
+
+/** Return the Scout owner's connected storages and all family share grants mapped to HUB user IDs. */
+export async function getHubFamilyGrantsSnapshot(): Promise<HubFamilyGrantsSnapshot> {
+  const ownerId = await resolveHubOwnerAccountId();
+  return getFamilyStore().read(async (tx) => {
+    const storageRows = await tx.query(
+      `SELECT id, provider, label, status, created_at
+       FROM connected_storages
+       WHERE account_id = $1
+       ORDER BY created_at ASC, id ASC`,
+      [ownerId],
+    );
+    const storages: HubFamilyStorageView[] = storageRows.map((row) => ({
+      id: String(row.id ?? ""),
+      provider: String(row.provider ?? ""),
+      label: typeof row.label === "string" && row.label.trim() ? row.label.trim() : String(row.provider ?? row.id ?? ""),
+      status: typeof row.status === "string" && row.status.trim() ? row.status.trim() : "active",
+      createdAt: String(row.created_at ?? ""),
+    }));
+    const grantRows = await tx.query(
+      `SELECT g.id AS grant_id,
+              g.storage_id,
+              g.member_account_id AS member_id,
+              ei.external_subject AS hub_user_id,
+              a.username AS member_username,
+              g.grant_state,
+              CAST(g.grant_version AS TEXT) AS grant_version,
+              g.created_at,
+              g.updated_at
+       FROM family_share_grants g
+       JOIN accounts a ON a.id = g.member_account_id
+       LEFT JOIN account_external_identities ei
+         ON ei.account_id = g.member_account_id AND ei.provider = $2
+       WHERE g.owner_account_id = $1
+       ORDER BY g.created_at ASC, g.id ASC`,
+      [ownerId, "hub"],
+    );
+    const grants: HubFamilyGrantView[] = grantRows.map((row) => ({
+      grantId: String(row.grant_id ?? ""),
+      storageId: String(row.storage_id ?? ""),
+      memberId: String(row.member_id ?? ""),
+      hubUserId: typeof row.hub_user_id === "string" && row.hub_user_id.trim() ? row.hub_user_id : null,
+      memberUsername: String(row.member_username ?? ""),
+      grantState: row.grant_state === "revoked" ? "revoked" : "active",
+      grantVersion: String(row.grant_version ?? "1"),
+      createdAt: String(row.created_at ?? ""),
+      updatedAt: String(row.updated_at ?? ""),
+    }));
+    return { storages, grants };
+  });
+}
