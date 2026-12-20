@@ -465,6 +465,8 @@ docker compose build --build-arg NPM_REGISTRY=https://registry.npmmirror.com
 
 > **上线前必须确认 `BUILD_COMMIT` 的来源分支。** `BUILD_COMMIT == HEAD` 只证明镜像来自当前 commit，不证明当前 commit 所在的**分支**已包含全部线上功能线（曾发生：部署了从未合并家庭共享线的分支，13 条 `/api/family/*`、`/api/auth/hub/*` 路由被静默挤掉）。`deploy.sh` 在构建完成后、`up -d` 之前会比对 `/app/apps/web/.next/app-path-routes-manifest.json` 的 key 集合与**运行中容器**的集合，**缺任何一条就非零退出并打印缺失清单**（不切换容器）；发版前也请用 `git branch -a --contains $(git rev-parse HEAD)` 确认来源分支。
 
+> **已批准 SHA 门禁（`refs/release/approved`）。** 前两道门禁拦不住「分支上多了一段未评审的产品代码」——工作树是干净的、路由表也没变。`deploy.sh` 在构建前读取 `refs/release/approved`（复审签字后由发布负责人推进：`git update-ref refs/release/approved <approved-sha>` 或 `git fetch origin +refs/release/approved:refs/release/approved`），用 `git rev-list <approved>..HEAD -- apps packages` 检查其中**所有改动产品代码**（排除 `tests/`、`fixtures/`、`*.test.*`、`*.spec.*`）的提交，有就打印清单并 `exit 1`；`refs/release/approved` 缺失同样按失败处理。应急逃生阀：`DEPLOY_ALLOW_UNREVIEWED=1`（只警告继续）。
+
 > **为什么要自校验?** 升级最阴的失败是**静默回退**:`git pull` 之后容器仍在跑**旧代码**,而所有常规信号都在骗你——宿主 `git rev-parse HEAD` 显示的是新 commit(和容器里实际跑的代码无关),盯镜像 hash 也没用(`--no-cache` 重建每次 hash 都不同,纯粹是构建不确定性)。#88–#98 就是这样连续五次「部署成功」实则一整天跑旧代码。所以真正的护栏不是缓存技巧,而是**一道检查**:把镜像构建时刻的 commit 盖进 `BUILD_COMMIT`,部署后比对运行容器的 `BUILD_COMMIT` 是否等于 `HEAD`,不等就报错——无论病根是构建缓存、`git pull` 空转、还是容器没被重建,都会当场暴露而非静默溜过。
 >
 > `deploy.sh` 顺带传 `GIT_SHA=$(git rev-parse HEAD)` 作构建参数,Dockerfile 用它在 `COPY . .` 前触发缓存失效(ARG 在**首次使用**时 cache-miss,连带其后各层重建),每换 commit 强制重传源码 + 重建,而慢的 `npm ci` 依赖层仍走缓存。**不必 `--no-cache`**(那会把依赖层也丢掉,慢几分钟)。装了 buildx / 用内置 BuildKit 的宿主本就内容寻址、`COPY` 可靠,这层主要是给用**经典构建器**(`DOCKER_BUILDKIT=0` 或很老的 Docker)的自部署者兜底;两种构建器下都正确无副作用。
