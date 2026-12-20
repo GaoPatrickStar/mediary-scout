@@ -933,7 +933,9 @@ async function persistSingleSeason(input: {
   // MEDIARY_SCOUT_PRIMARY_UPGRADE=0 可立即回退成只审计。逐集失败隔离，旧文件不删。
   let upgradeEvents: AuditEvent[] = [];
   if (primaryUpgradeEnabled()) {
-    const usedByReturn = returnResult?.plan.extraTransfersUsed ?? 0;
+    // 只有回归实际执行了转存才占额度；开关关闭时 plan 只是只读计划，不消耗预算。
+    const usedByReturn =
+      driveReturnRecycleEnabled() && returnResult ? returnResult.plan.extraTransfersUsed : 0;
     const remaining = Math.max(0, MAX_EXTRA_PRIMARY_TRANSFERS_PER_SEASON - usedByReturn);
     if (remaining > 0) {
       const upgradeRun = await runSeasonPrimaryUpgradeWiring({
