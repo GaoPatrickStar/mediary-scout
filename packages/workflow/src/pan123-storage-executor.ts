@@ -138,17 +138,56 @@ export class Pan123StorageExecutor implements StorageExecutor {
    *  Dead / denied / unparseable shares return `unavailable` (never throw); auth errors
    *  still surface so the drive can freeze. Folder children are expanded one level,
    *  bounded by `maxRequests` (hitting the bound marks the listing `partial`). */
-  async previewShare(input: { url: string; password?: string; maxRequests?: number }): Promise<SharePreviewListing> {
+  async previewShare(input: {
+    url: string;
+    password?: string;
+    maxRequests?: number;
+    deadlineAtMs?: number;
+  }): Promise<SharePreviewListing> {
     const parsed = parsePan123ShareUrl(input.url);
     if (!parsed) return { status: "unavailable", files: [], reason: "unparseable_share_url", requests: 0 };
     const sharePwd = input.password || parsed.sharePwd;
-    const maxRequests = Math.max(1, input.maxRequests ?? 4);
+    const maxRequests = Math.max(0, input.maxRequests ?? 4);
+    const deadlineAtMs = input.deadlineAtMs;
+    const pastDeadline = (): boolean => deadlineAtMs !== undefined && Date.now() >= deadlineAtMs;
+    if (maxRequests === 0 || pastDeadline()) {
+      return {
+        status: "partial",
+        files: [],
+        reason: pastDeadline() ? "preview_deadline" : "request_budget_exhausted",
+        requests: 0,
+      };
+    }
     const files: SharePreviewFile[] = [];
     let requests = 0;
     let truncated = false;
+    // CN-03: count ACTUAL HTTP requests (listShareDir auto-paginates → one call may be
+    // several /share/get requests). The bounded variant stops at the remaining cap/deadline.
+    const listPaged = async (
+      parentFileId?: string,
+    ): Promise<{ items: Pan123Item[]; httpRequests: number; truncated: boolean }> => {
+      const remaining = Math.max(0, maxRequests - requests);
+      if (typeof this.client.listShareDirPaged === "function") {
+        return this.client.listShareDirPaged({
+          shareKey: parsed.shareKey,
+          sharePwd,
+          ...(parentFileId === undefined ? {} : { parentFileId }),
+          maxHttpRequests: remaining,
+          ...(deadlineAtMs === undefined ? {} : { deadlineAtMs }),
+        });
+      }
+      const items = await this.client.listShareDir({
+        shareKey: parsed.shareKey,
+        sharePwd,
+        ...(parentFileId === undefined ? {} : { parentFileId }),
+      });
+      return { items, httpRequests: 1, truncated: false };
+    };
     try {
-      const root = await this.client.listShareDir({ shareKey: parsed.shareKey, sharePwd });
-      requests += 1;
+      const rootPage = await listPaged();
+      const root = rootPage.items;
+      requests += rootPage.httpRequests;
+      if (rootPage.truncated) truncated = true;
       const folders: Pan123Item[] = [];
       for (const item of root) {
         if (item.isFolder) {
@@ -163,16 +202,14 @@ export class Pan123StorageExecutor implements StorageExecutor {
         }
       }
       for (const folder of folders) {
-        if (requests >= maxRequests) {
+        if (requests >= maxRequests || pastDeadline()) {
           truncated = true;
           break;
         }
-        const children = await this.client.listShareDir({
-          shareKey: parsed.shareKey,
-          sharePwd,
-          parentFileId: folder.id,
-        });
-        requests += 1;
+        const childPage = await listPaged(folder.id);
+        const children = childPage.items;
+        requests += childPage.httpRequests;
+        if (childPage.truncated) truncated = true;
         for (const child of children) {
           const path = `${folder.name}/${child.name}`;
           if (child.isFolder) {

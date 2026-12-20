@@ -42,7 +42,12 @@ import {
   varietySeasonKey,
 } from "./acquisition-v2/variety-extras.js";
 import { placeholderEpisodeNumbers } from "./acquisition-v2/sync-need.js";
-import { buildQualityEvidence, serializeQualityEvidence } from "./media-quality.js";
+import {
+  buildQualityEvidence,
+  compareReliableQuality,
+  reliableQualityTier,
+  serializeQualityEvidence,
+} from "./media-quality.js";
 import {
   backfillAuditEventsForCopies,
   provenancePrimaryStorageId,
@@ -1027,6 +1032,59 @@ async function varietyPlaceholderOption(
   }
 }
 
+/** CN-03: already-obtained single episodes eligible for a quality upgrade this run.
+ *  A primary-drive copy that is either (a) provably lower than another drive's copy, OR
+ *  (b) simply not at the top resolution yet (e.g. only 123 has 1080p — a later 123 4K
+ *  must still be evaluable). Only reads episode_copies (no search, no scan). */
+async function resolveUpgradeEpisodes(input: {
+  repository: WorkflowRepository;
+  seasonId: string;
+  primaryStorageId: string | null;
+}): Promise<{ episodeCodes: string[]; existingCopies: Record<string, Array<{ storageId: string; quality: string | null; fileStatus: string }>> }> {
+  if (!input.primaryStorageId || !input.repository.listEpisodeCopies) {
+    return { episodeCodes: [], existingCopies: {} };
+  }
+  let copies: EpisodeCopy[];
+  try {
+    copies = await input.repository.listEpisodeCopies(input.seasonId);
+  } catch {
+    return { episodeCodes: [], existingCopies: {} };
+  }
+  const byEpisode = new Map<string, EpisodeCopy[]>();
+  for (const copy of copies) {
+    if (copy.fileStatus === "missing_on_drive") continue;
+    const list = byEpisode.get(copy.episodeCode) ?? [];
+    list.push(copy);
+    byEpisode.set(copy.episodeCode, list);
+  }
+  const episodeCodes: string[] = [];
+  const existingCopies: Record<string, Array<{ storageId: string; quality: string | null; fileStatus: string }>> = {};
+  for (const [episodeCode, list] of byEpisode) {
+    const primary = list.find((c) => c.storageId === input.primaryStorageId);
+    if (!primary) continue;
+    const primaryTier = reliableQualityTier(primary.quality);
+    const betterElsewhere = list.some(
+      (c) =>
+        c.storageId !== input.primaryStorageId &&
+        reliableQualityTier(c.quality) &&
+        primaryTier !== null &&
+        compareReliableQuality(c.quality, primary.quality) < 0,
+    );
+    // Below the top resolution (e.g. 1080p on the primary) is still upgradeable even when
+    // no other drive has a better copy.
+    const belowTop = primaryTier !== null && primaryTier.resolutionRank < 400;
+    if (!betterElsewhere && !belowTop) continue;
+    episodeCodes.push(episodeCode);
+    existingCopies[episodeCode] = list.map((c) => ({
+      storageId: c.storageId,
+      quality: c.quality,
+      fileStatus: c.fileStatus ?? "present",
+    }));
+  }
+  episodeCodes.sort();
+  return { episodeCodes, existingCopies };
+}
+
 export async function runType3MonitoringV2AndPersist(
   input: TvV2Common & {
     season: TrackedSeason;
@@ -1047,9 +1105,62 @@ export async function runType3MonitoringV2AndPersist(
   // stops re-searching them. Absent for every other season.
   const placeholderOption = await varietyPlaceholderOption(input, input.title, input.season.seasonNumber);
   const placeholderSet = new Set(placeholderOption.placeholderEpisodes ?? []);
+  // CN-03: primary-drive copies with provably lower quality than another drive → upgrade
+  // candidates evaluated on THIS run's snapshots (never a new search).
+  const upgradePrimaryStorageId = input.drives?.[0]?.storageId ?? input.connectedStorageId ?? null;
+  const upgradePlan = await resolveUpgradeEpisodes({
+    repository: input.repository,
+    seasonId: input.season.id,
+    primaryStorageId: upgradePrimaryStorageId,
+  });
+  const primaryExecutor = input.drives?.[0]?.storage ?? input.storage;
+  const primaryProvider = String(input.drives?.[0]?.provider ?? input.storageProvider ?? "").toLowerCase();
+  const upgradePrimaryBrand = primaryProvider.includes("123")
+    ? ("123" as const)
+    : primaryProvider.includes("quark")
+      ? ("quark" as const)
+      : primaryProvider.includes("uc")
+        ? ("uc" as const)
+        : undefined;
   const bridged = await runTvAcquisitionV2({
     title: input.title,
     mode: "type3",
+    ...(upgradePlan.episodeCodes.length > 0
+      ? {
+          upgradeEpisodes: upgradePlan.episodeCodes,
+          upgradeExistingCopies: upgradePlan.existingCopies,
+          ...(upgradePrimaryStorageId ? { upgradePrimaryStorageId } : {}),
+          ...(upgradePrimaryBrand ? { upgradePrimaryBrand } : {}),
+          ...(typeof primaryExecutor.previewShare === "function"
+            ? {
+                upgradePreview: async ({
+                  url,
+                  password,
+                  maxRequests,
+                  deadlineAtMs,
+                }: {
+                  url: string;
+                  password?: string;
+                  episodeNumber: number;
+                  maxRequests?: number;
+                  deadlineAtMs?: number;
+                }) => {
+                  const listing = await primaryExecutor.previewShare!({
+                    url,
+                    ...(password ? { password } : {}),
+                    ...(maxRequests === undefined ? {} : { maxRequests }),
+                    ...(deadlineAtMs === undefined ? {} : { deadlineAtMs }),
+                  });
+                  return {
+                    status: listing.status,
+                    files: listing.files.filter((file) => !file.isFolder).map((file) => file.path || file.name),
+                    requests: listing.requests,
+                  };
+                },
+              }
+            : {}),
+        }
+      : {}),
     seasons: [
       {
         seasonNumber: input.season.seasonNumber,

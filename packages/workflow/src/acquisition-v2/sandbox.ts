@@ -329,6 +329,7 @@ export interface SharePreviewPort {
     url: string;
     password?: string;
     maxRequests: number;
+    deadlineAtMs?: number;
   }): Promise<SharePreviewListing>;
 }
 
@@ -591,6 +592,16 @@ export class TaskSandbox {
   private readonly previewEvidence = new Map<string, SelectionEvidence>();
   /** Design budget for previews: ≤4 shares, ≤8 requests, ≤5s wall clock. */
   private readonly previewBudget = new SharePreviewBudget();
+
+  /** CN-03: what is left of the CN-01 preview budget after need-driven previews —
+   *  the upgrade evaluation may only spend the remainder (no budget reset). */
+  previewBudgetRemaining(): { shares: number; requests: number; ms: number } {
+    return {
+      shares: this.previewBudget.remainingShares(),
+      requests: this.previewBudget.remainingRequests(),
+      ms: this.previewBudget.remainingMs(),
+    };
+  }
   private readonly replace: TaskSandboxOptions["replace"];
   private readonly isRejected: TaskSandboxOptions["isRejected"];
   private readonly protectExistingFiles: boolean;
@@ -2405,6 +2416,7 @@ export class TaskSandbox {
           url: link.url,
           ...(link.password === undefined ? {} : { password: link.password }),
           maxRequests: this.previewBudget.remainingRequests(),
+          deadlineAtMs: Date.now() + budgetMs,
         }),
         timeout,
       ]);

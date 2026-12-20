@@ -155,7 +155,10 @@ export interface StorageExecutor {
   previewShare?(input: {
     url: string;
     password?: string;
+    /** Hard cap on directory requests (0 = do not issue any request). */
     maxRequests?: number;
+    /** Absolute epoch-ms deadline: no further request is issued once reached. */
+    deadlineAtMs?: number;
   }): Promise<SharePreviewListing>;
   /** Resolve a playable direct download URL for a single file id on this drive.
    *  Throws DriveFileNotFoundError if the file was deleted/trashed on the drive,

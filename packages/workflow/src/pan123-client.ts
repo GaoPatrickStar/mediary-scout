@@ -348,9 +348,38 @@ export class Pan123Client {
    *  + data.Next,停止哨兵同 listFiles。合并所有页——分享顶层 >100 文件时不静默截断
    *  (no-silent-caps,转存完整性)。 */
   async listShareDir(input: { shareKey: string; sharePwd: string; parentFileId?: string }): Promise<Pan123Item[]> {
+    const { items } = await this.listShareDirPaged(input);
+    return items;
+  }
+
+  /**
+   * CN-03 preview-only bounded variant of `listShareDir`: the same auto-pagination, but
+   * the caller gets back how many HTTP requests were actually made and can cap them
+   * (`maxHttpRequests`) and/or stop at an absolute deadline (`deadlineAtMs`). Every page
+   * is one HTTP request to /share/get — a single `listShareDir` call may issue several.
+   * Transfer code keeps using `listShareDir` (unbounded full listing).
+   */
+  async listShareDirPaged(input: {
+    shareKey: string;
+    sharePwd: string;
+    parentFileId?: string;
+    maxHttpRequests?: number;
+    deadlineAtMs?: number;
+  }): Promise<{ items: Pan123Item[]; httpRequests: number; truncated: boolean }> {
     const out: Pan123Item[] = [];
     let next = "0";
+    let httpRequests = 0;
+    let truncated = false;
+    const cap = input.maxHttpRequests ?? 100;
     for (let guard = 0; guard < 100; guard++) {
+      if (httpRequests >= cap) {
+        truncated = true;
+        break;
+      }
+      if (input.deadlineAtMs !== undefined && Date.now() >= input.deadlineAtMs) {
+        truncated = true;
+        break;
+      }
       const resp = await this.signed("/share/get", {
         method: "GET",
         query: {
@@ -365,6 +394,7 @@ export class Pan123Client {
           event: "homeListFile",
         },
       });
+      httpRequests += 1;
       const d = (resp["data"] ?? {}) as Record<string, unknown>;
       const infoList = Array.isArray(d["InfoList"]) ? (d["InfoList"] as unknown[]) : [];
       for (const it of infoList) {
@@ -376,7 +406,7 @@ export class Pan123Client {
       }
       next = String(nextCursor);
     }
-    return out;
+    return { items: out, httpRequests, truncated };
   }
 
   // ── 转存链(share/get → file/copy/async) ─────────────────────────────────

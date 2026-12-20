@@ -69,6 +69,10 @@ export class SharePreviewBudget {
     return Math.max(0, this.maxWallMs - (this.now() - this.startedAtMs));
   }
 
+  remainingShares(): number {
+    return Math.max(0, this.maxShares - this.shares);
+  }
+
   remainingRequests(): number {
     return Math.max(0, this.maxRequests - this.requests);
   }

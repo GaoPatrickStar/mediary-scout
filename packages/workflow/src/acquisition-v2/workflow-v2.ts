@@ -1,7 +1,7 @@
 import type { AgentMemoryStore } from "../agent-memory.js";
 import type { LanguageModel } from "ai";
 import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
-import type { AuditEvent } from "../domain.js";
+import type { AuditEvent, ResourceSnapshot } from "../domain.js";
 import {
   bindRecoveryDirectories,
   ensureSeasonAcquisitionDirectories,
@@ -22,6 +22,17 @@ import { runAcquisitionV2, type AcquisitionV2Outcome, type RunAcquisitionV2Reque
 import type { JevJudge } from "../jev-judge.js";
 import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
 import { syncSeasonNeed } from "./sync-need.js";
+import {
+  decideEpisodeUpgrade,
+  evaluateUpgradeCandidates,
+  extractSharePassword,
+  normalizeShareIdentity,
+  type ShareBrand,
+  type UpgradePreviewListing,
+  type UpgradeVerdictResult,
+} from "./upgrade-shortlist.js";
+import { SHARE_PREVIEW_BUDGET } from "./share-preview.js";
+import type { ExistingCopyView } from "./upgrade-shortlist.js";
 import type { SearchProfile } from "./search-profile.js";
 
 /**
@@ -95,6 +106,30 @@ export interface RunAcquisitionV2WorkflowRequest {
   /** Ordered active drives for this account in unified multi-drive mode. */
   drives?: AcquisitionDriveContext[];
   onProgress?: (event: AgentToolEvent) => void;
+  /** CN-03: already-obtained single episodes evaluated for a quality upgrade against
+   *  THIS run's recalled snapshots (independent of the missing-episode need; the episode
+   *  may be provider_ahead / unaired). Empty/absent = no upgrade evaluation. */
+  upgradeEpisodes?: readonly string[];
+  /** CN-03: existing copies per episode (primary + other drives) and the primary storage
+   *  the upgrade must land on. Absent → decisions skip with `no_existing_copy`. */
+  upgradeExistingCopies?: Readonly<Record<string, readonly ExistingCopyView[]>>;
+  upgradePrimaryStorageId?: string;
+  /** CN-03: read-only preview of one share (CN-01 previewShare). Absent → no preview is
+   *  made and every candidate refuses with `preview_required`. */
+  upgradePreview?: (input: {
+    url: string;
+    password?: string;
+    episodeNumber: number;
+    /** Hard cap on directory requests for this call (剩余请求额度). */
+    maxRequests?: number;
+    /** Absolute epoch-ms deadline for this call (剩余时间额度). */
+    deadlineAtMs?: number;
+  }) => Promise<UpgradePreviewListing | null>;
+  /** CN-03: the primary drive's share brand — only its shares are upgrade candidates. */
+  upgradePrimaryBrand?: ShareBrand;
+  /** CN-03: snapshots already available for this season (no search started for them) —
+   *  evaluated even when the missing-episode need is empty. */
+  upgradeReusableSnapshots?: readonly { candidates: readonly { id: string; type: string; title: string; providerPayload?: Record<string, unknown> }[] }[];
 }
 
 export interface RunAcquisitionV2WorkflowResult {
@@ -151,6 +186,176 @@ async function resolveAcquisitionDirectories(
   });
 }
 
+type UpgradeSnapshotLike = {
+  candidates: readonly {
+    id: string;
+    type: string;
+    title: string;
+    providerPayload?: Record<string, unknown>;
+  }[];
+};
+
+/**
+ * CN-03 — evaluate already-obtained episodes for a quality upgrade against the snapshots
+ * available for THIS run (never a new search). Produces audit events only; no transfer.
+ *
+ *  - `budget` is the REMAINING CN-01 preview budget of this run (shared with need-driven
+ *    previews — never a fresh 4-share allocation); 0 = no preview request at all.
+ *  - Only candidates that can land on the primary drive are previewed (`primaryBrand`);
+ *    magnets and other drives never consume the budget.
+ *  - The preview link carries the share password (payload or `?pwd=`/`提取码:` in the URL).
+ */
+export async function buildUpgradeAuditEvents(
+  request: RunAcquisitionV2WorkflowRequest,
+  snapshots: readonly UpgradeSnapshotLike[],
+  budget: { shares: number; requests: number; ms: number },
+): Promise<AuditEvent[]> {
+  const episodeCodes = request.upgradeEpisodes ?? [];
+  if (episodeCodes.length === 0) return [];
+  const mapped = snapshots.map((snapshot) => ({
+    candidates: snapshot.candidates.map((candidate) => ({
+      id: candidate.id,
+      type: candidate.type,
+      title: candidate.title,
+      url: String((candidate.providerPayload as Record<string, unknown> | undefined)?.["url"] ?? ""),
+      password:
+        (candidate.providerPayload as Record<string, unknown> | undefined)?.["password"] === undefined
+          ? null
+          : String((candidate.providerPayload as Record<string, unknown>)["password"]),
+    })),
+  }));
+  const candidates = mapped.flatMap((snapshot) => snapshot.candidates);
+  if (candidates.length === 0) {
+    return [
+      {
+        type: "upgrade_evaluation_skipped",
+        message: `本轮无快照，${episodeCodes.length} 集画质升级评估跳过（不发起搜索）`,
+        data: { episodes: [...episodeCodes], reason: "no_snapshot_no_search" },
+      },
+    ];
+  }
+  const primaryBrand = request.upgradePrimaryBrand;
+  // 剩余 wall clock：0 → 一个预览都不发（等价于 0 个分享额度），后续请求不再发出。
+  const deadlineAtMs = Date.now() + Math.max(0, budget.ms);
+  const effectiveShares = Date.now() >= deadlineAtMs ? 0 : Math.max(0, budget.shares);
+  const evaluations = evaluateUpgradeCandidates({
+    episodeCodes,
+    snapshots: mapped,
+    previewBudget: effectiveShares,
+    ...(primaryBrand ? { primaryBrand } : {}),
+  });
+  if (evaluations.length === 0) return [];
+
+  // One link per share: prefer the variant that already carries the extraction code.
+  const linkByShareKey = new Map<string, { url: string; password: string | null }>();
+  for (const candidate of candidates) {
+    const identity = normalizeShareIdentity(candidate.url);
+    if (!identity) continue;
+    const password = extractSharePassword(candidate.url, candidate.password);
+    const existing = linkByShareKey.get(identity.key);
+    if (!existing || (!existing.password && password)) {
+      linkByShareKey.set(identity.key, { url: candidate.url, password });
+    }
+  }
+
+  const previewCache = new Map<string, UpgradePreviewListing | null>();
+  let sharesLeft = Math.max(0, budget.shares);
+  let requestsLeft = Math.max(0, budget.requests);
+  const verdicts: UpgradeVerdictResult[] = [];
+  for (const evaluation of evaluations) {
+    for (const shareKey of evaluation.previewOrder) {
+      if (previewCache.has(shareKey)) continue;
+      const link = linkByShareKey.get(shareKey);
+      if (
+        !request.upgradePreview ||
+        sharesLeft <= 0 ||
+        requestsLeft <= 0 ||
+        Date.now() >= deadlineAtMs ||
+        !link
+      ) {
+        previewCache.set(shareKey, null);
+        continue;
+      }
+      sharesLeft -= 1;
+      const remainingMs = Math.max(1, deadlineAtMs - Date.now());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeout = new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), remainingMs);
+          (timer as { unref?: () => void }).unref?.();
+        });
+        const listing = await Promise.race([
+          request.upgradePreview({
+            url: link.url,
+            ...(link.password ? { password: link.password } : {}),
+            episodeNumber: evaluation.episodeNumber,
+            maxRequests: requestsLeft,
+            deadlineAtMs,
+          }),
+          timeout,
+        ]);
+        if (timer) clearTimeout(timer);
+        if (listing === null) {
+          // The wall clock ran out mid-preview: no further preview request may be issued.
+          requestsLeft = 0;
+          previewCache.set(shareKey, null);
+        } else {
+          requestsLeft -= Math.max(1, listing.requests ?? 1);
+          previewCache.set(shareKey, listing);
+        }
+      } catch {
+        if (timer) clearTimeout(timer);
+        requestsLeft -= 1;
+        previewCache.set(shareKey, null);
+      }
+    }
+    verdicts.push(
+      decideEpisodeUpgrade({
+        episodeCode: evaluation.episodeCode,
+        episodeNumber: evaluation.episodeNumber,
+        primaryStorageId: request.upgradePrimaryStorageId ?? "",
+        ...(primaryBrand ? { primaryBrand } : {}),
+        existingCopies: request.upgradeExistingCopies?.[evaluation.episodeCode] ?? [],
+        shortlist: evaluation.shortlist,
+        previewFor: (shareKey) => previewCache.get(shareKey) ?? null,
+        previewBudget: effectiveShares,
+      }),
+    );
+  }
+
+  return [
+    {
+      type: "upgrade_shortlist",
+      message: `画质升级候选收敛：${evaluations.length} 集待评估（本轮快照）`,
+      data: {
+        // P3: 主盘品牌无法识别时的降级（回退到所有非 magnet 分享）在审计里显式标注。
+        primaryBrand: primaryBrand ?? "primary_brand_unknown",
+        episodes: evaluations.map((evaluation) => ({
+          episodeCode: evaluation.episodeCode,
+          totalCandidates: evaluation.shortlist.totalCandidates,
+          uniqueShares: evaluation.shortlist.uniqueShares,
+          explicit: evaluation.explicitEntries,
+          previewOrder: evaluation.previewOrder,
+        })),
+      },
+    },
+    {
+      type: "upgrade_decision",
+      message: `画质升级评估：${verdicts.filter((v) => v.verdict === "allow_upgrade").length} 集允许升级 / ${verdicts.filter((v) => v.verdict === "refuse").length} 集拒绝 / ${verdicts.filter((v) => v.verdict === "skip").length} 集跳过（仅审计，未转存）`,
+      data: {
+        decisions: verdicts.map((verdict) => ({
+          episodeCode: verdict.episodeCode,
+          verdict: verdict.verdict,
+          reason: verdict.reason,
+          candidateRef: verdict.candidateRef,
+          shareKey: verdict.shareKey,
+          attempts: verdict.attempts,
+        })),
+      },
+    },
+  ];
+}
+
 export async function runAcquisitionV2Workflow(
   request: RunAcquisitionV2WorkflowRequest,
 ): Promise<RunAcquisitionV2WorkflowResult> {
@@ -188,6 +393,21 @@ export async function runAcquisitionV2Workflow(
   // A leftover may be the only copy of an episode the DB already calls obtained.
   if (before.missing.length === 0 && !request.userRequest && !request.stagingRecovery) {
     // Already current — no agent run, no side effects (the type-3 no-op path).
+    // CN-03: an upgrade evaluation cannot run here either — with no run there is no
+    // snapshot, and CN-03 forbids starting a search just to look for upgrades. Record
+    // that explicitly instead of silently swallowing the pending evaluation.
+    // CN-03: with no agent run there is no NEW snapshot, but snapshots already available
+    // for this season (request.upgradeReusableSnapshots) are still evaluated — no search is
+    // started. With none, record the explicit skip.
+    const upgradeSkipEvents = await buildUpgradeAuditEvents(
+      request,
+      request.upgradeReusableSnapshots ?? [],
+      {
+        shares: SHARE_PREVIEW_BUDGET.maxShares,
+        requests: SHARE_PREVIEW_BUDGET.maxRequests,
+        ms: SHARE_PREVIEW_BUDGET.maxWallMs,
+      },
+    );
     return {
       directories,
       missingBefore: [],
@@ -196,7 +416,7 @@ export async function runAcquisitionV2Workflow(
       stillMissing: [],
       obtained: before.obtained,
       providerAhead: before.providerAhead,
-      auditEvents: [],
+      auditEvents: upgradeSkipEvents,
     };
   }
 
@@ -260,6 +480,22 @@ export async function runAcquisitionV2Workflow(
     obtained: [...priorObtained, ...v2.coverage.obtained],
   });
 
+  // CN-03: evaluate already-obtained episodes for a quality upgrade against THIS run's
+  // recalled snapshots (never a new search). Audit only — no transfer here.
+  // CN-03: evaluate already-obtained episodes for a quality upgrade against THIS run's
+  // recalled snapshots (never a new search). Audit only — no transfer here.
+  // Shared budget: only what this run's need-driven previews left over (never a reset).
+  const upgradeBudget = v2.previewBudgetRemaining ?? {
+    shares: SHARE_PREVIEW_BUDGET.maxShares,
+    requests: SHARE_PREVIEW_BUDGET.maxRequests,
+    ms: SHARE_PREVIEW_BUDGET.maxWallMs,
+  };
+  const upgradeEvents: AuditEvent[] = await buildUpgradeAuditEvents(
+    request,
+    v2.outcome.resourceSnapshots,
+    upgradeBudget,
+  );
+
   // Best-effort real landed size for the notification (true per-episode bytes,
   // not a claimed quality). Reads AFTER the acquisition succeeded; on the heavy
   // run where the 115 call budget is spent this returns undefined rather than
@@ -311,7 +547,7 @@ export async function runAcquisitionV2Workflow(
     stillMissing: after.missing,
     obtained: after.obtained,
     providerAhead: after.providerAhead,
-    auditEvents: v2.auditEvents,
+    auditEvents: [...v2.auditEvents, ...upgradeEvents],
     ...(v2.originalFileNames ? { originalFileNames: v2.originalFileNames } : {}),
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
     ...(landed ? { landedFileCount: landed.fileCount, landedBytes: landed.totalBytes } : {}),

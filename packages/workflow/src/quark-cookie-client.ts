@@ -339,10 +339,41 @@ export class QuarkCookieClient {
     size?: number;
     maxItems?: number;
   }): Promise<QuarkShareItem[]> {
+    const { items } = await this.listShareDetailPaged(input);
+    return items;
+  }
+
+  /**
+   * CN-03 preview-only bounded variant of `listShareDetail`: same auto-pagination, but
+   * exposes how many HTTP requests were actually made and accepts a hard cap
+   * (`maxHttpRequests`) plus an absolute deadline (`deadlineAtMs`). A single
+   * `listShareDetail` call may issue several page requests. Transfer code keeps using
+   * `listShareDetail` (unbounded full listing).
+   */
+  async listShareDetailPaged(input: {
+    pwd_id: string;
+    stoken: string;
+    pdirFid?: string;
+    page?: number;
+    size?: number;
+    maxItems?: number;
+    maxHttpRequests?: number;
+    deadlineAtMs?: number;
+  }): Promise<{ items: QuarkShareItem[]; httpRequests: number; truncated: boolean }> {
     const size = input.size ?? this.listPageSize;
     const firstPage = input.page ?? 1;
     const items: QuarkShareItem[] = [];
+    let httpRequests = 0;
+    let truncated = false;
     for (let page = firstPage; ; page += 1) {
+      if (httpRequests >= (input.maxHttpRequests ?? Number.POSITIVE_INFINITY)) {
+        truncated = true;
+        break;
+      }
+      if (input.deadlineAtMs !== undefined && Date.now() >= input.deadlineAtMs) {
+        truncated = true;
+        break;
+      }
       if (page > firstPage && this.listPageDelayMs > 0) {
         await this.sleepFn(this.listPageDelayMs);
       }
@@ -358,6 +389,7 @@ export class QuarkCookieClient {
         ["_fetch_total", "1"],
         ["_sort", "file_type:asc,updated_at:desc"],
       ]);
+      httpRequests += 1;
       const data = unwrap(response, this.errCode("SHARE_DETAIL_FAILED"));
       const pageItems = listFrom(data) as QuarkShareItem[];
       items.push(...pageItems);
@@ -372,7 +404,7 @@ export class QuarkCookieClient {
         );
       }
     }
-    return items;
+    return { items, httpRequests, truncated };
   }
 
   /** Step 3: save selected share files into a destination directory; returns task_id. */

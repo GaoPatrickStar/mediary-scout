@@ -204,6 +204,8 @@ export interface RunAcquisitionV2Result extends AcquisitionAgentResult {
   originalFileNames?: Record<string, string>;
   /** Drives on which season/movie target directories were materialized during this run. */
   touchedTargetDrives?: ReturnType<MultiDriveStorageV2["touchedTargetDrives"]>;
+  /** CN-03: preview budget left after this run's need-driven previews. */
+  previewBudgetRemaining?: { shares: number; requests: number; ms: number };
   /** Present only on a replace_request run. */
   replacement?: {
     /** One entry per episode (the last report wins). candidateId here is the
@@ -417,7 +419,13 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   );
   const sharePreview = canPreviewShares
     ? {
-        preview: async (input: { candidateId: string; url: string; password?: string; maxRequests: number }) => {
+        preview: async (input: {
+          candidateId: string;
+          url: string;
+          password?: string;
+          maxRequests: number;
+          deadlineAtMs?: number;
+        }) => {
           const brand = brandOfUrl(input.url);
           const executor = brand ? previewExecutorsByBrand.get(normalizeCandidateDriveBrand(brand)) : undefined;
           if (!executor?.previewShare) {
@@ -427,6 +435,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
             url: input.url,
             ...(input.password === undefined ? {} : { password: input.password }),
             maxRequests: input.maxRequests,
+            ...(input.deadlineAtMs === undefined ? {} : { deadlineAtMs: input.deadlineAtMs }),
           });
         },
       }
@@ -909,6 +918,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   return {
     ...result,
     outcome: { resourceSnapshots, decisions, transferAttempts },
+    previewBudgetRemaining: sandbox.previewBudgetRemaining(),
     auditEvents: sandbox.auditTrail(),
     ...(Object.keys(originalFileNames).length > 0 ? { originalFileNames } : {}),
     ...(storage instanceof MultiDriveStorageV2

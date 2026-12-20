@@ -60,6 +60,14 @@ export interface RunTvAcquisitionV2Request {
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
   /** A replace_request run (see orchestrator.userRequest). */
   userRequest?: RunAcquisitionV2WorkflowRequest["userRequest"];
+  /** CN-03: already-obtained episodes evaluated for a quality upgrade on this run's
+   *  recalled snapshots (independent of the missing-episode need). */
+  upgradeEpisodes?: readonly string[];
+  upgradeExistingCopies?: RunAcquisitionV2WorkflowRequest["upgradeExistingCopies"];
+  upgradePrimaryStorageId?: string;
+  upgradePrimaryBrand?: RunAcquisitionV2WorkflowRequest["upgradePrimaryBrand"];
+  upgradePreview?: RunAcquisitionV2WorkflowRequest["upgradePreview"];
+  upgradeReusableSnapshots?: RunAcquisitionV2WorkflowRequest["upgradeReusableSnapshots"];
   /** See orchestrator.protectExisting. */
   protectExisting?: RunAcquisitionV2WorkflowRequest["protectExisting"];
   /** See orchestrator.rejectedLookup. */
@@ -129,6 +137,14 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
     ...(request.memory ? { memory: request.memory } : {}),
     ...(request.userRequest ? { userRequest: request.userRequest } : {}),
+    ...(request.upgradeEpisodes && request.upgradeEpisodes.length > 0
+      ? { upgradeEpisodes: request.upgradeEpisodes }
+      : {}),
+    ...(request.upgradeExistingCopies ? { upgradeExistingCopies: request.upgradeExistingCopies } : {}),
+    ...(request.upgradePrimaryStorageId ? { upgradePrimaryStorageId: request.upgradePrimaryStorageId } : {}),
+    ...(request.upgradePrimaryBrand ? { upgradePrimaryBrand: request.upgradePrimaryBrand } : {}),
+    ...(request.upgradePreview ? { upgradePreview: request.upgradePreview } : {}),
+    ...(request.upgradeReusableSnapshots ? { upgradeReusableSnapshots: request.upgradeReusableSnapshots } : {}),
     ...(request.protectExisting ? { protectExisting: request.protectExisting } : {}),
     ...(request.rejectedLookup ? { rejectedLookup: request.rejectedLookup } : {}),
     ...(request.linkHistory ? { linkHistory: request.linkHistory } : {}),

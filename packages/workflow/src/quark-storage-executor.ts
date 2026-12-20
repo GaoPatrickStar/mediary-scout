@@ -122,11 +122,26 @@ export class QuarkStorageExecutor implements StorageExecutor {
    *  Dead / denied / unparseable shares return `unavailable` (never throw); auth errors
    *  still surface so the drive can freeze. Sub-folders are expanded one level, bounded
    *  by `maxRequests` (hitting the bound marks the listing `partial`). */
-  async previewShare(input: { url: string; password?: string; maxRequests?: number }): Promise<SharePreviewListing> {
+  async previewShare(input: {
+    url: string;
+    password?: string;
+    maxRequests?: number;
+    deadlineAtMs?: number;
+  }): Promise<SharePreviewListing> {
     const parsed = parseCloudFamilyShareUrl(input.url, this.profile);
     if (!parsed) return { status: "unavailable", files: [], reason: "unparseable_share_url", requests: 0 };
     const passcode = input.password || parsed.passcode;
-    const maxRequests = Math.max(1, input.maxRequests ?? 4);
+    const maxRequests = Math.max(0, input.maxRequests ?? 4);
+    const deadlineAtMs = input.deadlineAtMs;
+    const pastDeadline = (): boolean => deadlineAtMs !== undefined && Date.now() >= deadlineAtMs;
+    if (maxRequests === 0 || pastDeadline()) {
+      return {
+        status: "partial",
+        files: [],
+        reason: pastDeadline() ? "preview_deadline" : "request_budget_exhausted",
+        requests: 0,
+      };
+    }
     const files: SharePreviewFile[] = [];
     let requests = 0;
     let truncated = false;
@@ -134,11 +149,32 @@ export class QuarkStorageExecutor implements StorageExecutor {
       const n = typeof item.size === "number" ? item.size : Number(item.size);
       return Number.isFinite(n) && n > 0 ? n : undefined;
     };
+    // CN-03: count ACTUAL HTTP requests — listShareDetail auto-paginates (one call may
+    // be several page requests). The bounded variant stops at the remaining cap/deadline.
+    const listPaged = async (
+      stoken: string,
+      pdirFid: string,
+    ): Promise<{ items: QuarkItem[]; httpRequests: number; truncated: boolean }> => {
+      const remaining = Math.max(0, maxRequests - requests);
+      if (typeof this.client.listShareDetailPaged === "function") {
+        return this.client.listShareDetailPaged({
+          pwd_id: parsed.pwdId,
+          stoken,
+          pdirFid,
+          maxHttpRequests: remaining,
+          ...(deadlineAtMs === undefined ? {} : { deadlineAtMs }),
+        });
+      }
+      const items = await this.client.listShareDetail({ pwd_id: parsed.pwdId, stoken, pdirFid });
+      return { items, httpRequests: 1, truncated: false };
+    };
     try {
       const stoken = await this.client.getShareToken({ pwd_id: parsed.pwdId, passcode });
       requests += 1;
-      const root = await this.client.listShareDetail({ pwd_id: parsed.pwdId, stoken, pdirFid: "0" });
-      requests += 1;
+      const rootPage = await listPaged(stoken, "0");
+      const root = rootPage.items;
+      requests += rootPage.httpRequests;
+      if (rootPage.truncated) truncated = true;
       const folders: Array<{ fid: string; name: string }> = [];
       for (const item of root) {
         const name = item.file_name ?? "";
@@ -153,16 +189,14 @@ export class QuarkStorageExecutor implements StorageExecutor {
         }
       }
       for (const folder of folders) {
-        if (requests >= maxRequests) {
+        if (requests >= maxRequests || pastDeadline()) {
           truncated = true;
           break;
         }
-        const children = await this.client.listShareDetail({
-          pwd_id: parsed.pwdId,
-          stoken,
-          pdirFid: folder.fid,
-        });
-        requests += 1;
+        const childPage = await listPaged(stoken, folder.fid);
+        const children = childPage.items;
+        requests += childPage.httpRequests;
+        if (childPage.truncated) truncated = true;
         for (const item of children) {
           const name = item.file_name ?? "";
           if (!name) continue;
