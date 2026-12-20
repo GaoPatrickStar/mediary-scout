@@ -24,12 +24,36 @@ import type { ExistingCopyView } from "./upgrade-shortlist.js";
 
 export const UPGRADE_RESULT_AUDIT_TYPE = "upgrade_result";
 
+/** 灰度配置键：逗号分隔的 `<tmdbId>:<seasonNumber>`（例如 `106449:1` = 凡人修仙传 S1）。 */
+export const PRIMARY_UPGRADE_SEASONS_ENV = "MEDIARY_SCOUT_PRIMARY_UPGRADE_SEASONS";
+
+/** 解析灰度季白名单。空/缺配置 = 空集合（**缺配置不全量写盘**）。 */
+export function parsePrimaryUpgradeSeasons(
+  env: Record<string, string | undefined> = process.env,
+): Set<string> {
+  const raw = (env[PRIMARY_UPGRADE_SEASONS_ENV] ?? "").trim();
+  if (!raw) return new Set();
+  const out = new Set<string>();
+  for (const part of raw.split(",")) {
+    const m = /^(\d+)\s*:\s*(\d+)$/.exec(part.trim());
+    if (m) out.add(`${Number(m[1])}:${Number(m[2])}`);
+  }
+  return out;
+}
+
 /**
- * 实际升级开关。用户已授权「开启实际升级」→ 默认开启（无需改代码重启）；
- * 需要立刻回退原巡检行为时设 `MEDIARY_SCOUT_PRIMARY_UPGRADE=0`。
+ * 实际升级开关（CN-04 灰度）。
+ *  - `MEDIARY_SCOUT_PRIMARY_UPGRADE=0` → 立即回退成只审计（原巡检行为）。
+ *  - 否则必须命中白名单季 `MEDIARY_SCOUT_PRIMARY_UPGRADE_SEASONS=106449:1,...`；
+ *    **未配置或未命中 → 该季只审计**，不会全量写盘。
  */
-export function primaryUpgradeEnabled(env: Record<string, string | undefined> = process.env): boolean {
-  return env["MEDIARY_SCOUT_PRIMARY_UPGRADE"] !== "0";
+export function primaryUpgradeEnabled(
+  env: Record<string, string | undefined> = process.env,
+  season?: { tmdbId: number; seasonNumber: number },
+): boolean {
+  if (env["MEDIARY_SCOUT_PRIMARY_UPGRADE"] === "0") return false;
+  if (season === undefined) return false;
+  return parsePrimaryUpgradeSeasons(env).has(`${season.tmdbId}:${season.seasonNumber}`);
 }
 
 /** `upgrade_decision` 审计事件里的一条决策（run-tv-v2 / workflow-v2 产出）。 */
@@ -39,6 +63,38 @@ export interface UpgradeDecisionAudit {
   reason: string;
   candidateRef: string | null;
   shareKey: string | null;
+}
+
+/** 落盘文件的正片/音轨/字幕复核结果（CN-03 原条款：正片、画质、字幕、音轨、可读流）。 */
+export interface LandedMediaVerification {
+  ok: boolean;
+  reason: string;
+  /** 真实探测到的音轨数（探测不可用时为 undefined）。 */
+  audioTracks?: number;
+  /** 是否有中文音轨 / 中文对白证据（国产片原生中文对白 → true）。 */
+  chineseAudio?: boolean;
+  /** 是否有中文字幕证据（内封轨或同目录外挂字幕）。 */
+  chineseSubtitle?: boolean;
+  /** 证据来源：container_probe / filename / external_subtitle / origin_cn。 */
+  evidenceFrom?: string[];
+}
+
+/**
+ * CN-04 预算共享（CN-02 回归 + CN-03 升级 = 每季每轮 1 次额外转存）：
+ *  - 回收开关关闭（回归只读计划）→ 额度 0 占用；
+ *  - 开关打开且回归正常返回 → 按它实际用掉的数量扣；
+ *  - 开关打开但回归异常（返回 null，结果不明）→ **按用满算**，不再给升级额度。
+ */
+export function primaryUpgradeTransferBudget(input: {
+  recycleEnabled: boolean;
+  returnKnown: boolean;
+  returnExtraTransfersUsed: number;
+  limit?: number;
+}): number {
+  const limit = input.limit ?? MAX_EXTRA_PRIMARY_TRANSFERS_PER_SEASON;
+  if (!input.recycleEnabled) return Math.max(0, limit);
+  if (!input.returnKnown) return 0;
+  return Math.max(0, limit - Math.max(0, input.returnExtraTransfersUsed));
 }
 
 export interface UpgradeExecutionPorts {
@@ -63,6 +119,12 @@ export interface UpgradeExecutionPorts {
   }>;
   /** 可播探测（Range）。 */
   verifyPlayable: (input: { fileId: string }) => Promise<{ playable: boolean; reason?: string }>;
+  /** 字幕/音轨复核（不能只看文件名画质与 Range 可读）。缺失 → 无法确认，不落库。 */
+  verifyMedia?: (input: {
+    fileId: string;
+    name: string;
+    episodeCode: string;
+  }) => Promise<LandedMediaVerification>;
   /** 落库：episode_copies 指向新文件（旧文件保留在盘上）。 */
   persistUpgrade: (input: {
     episodeCode: string;
@@ -129,6 +191,32 @@ export function landedQualityProvesUpgrade(input: {
 }
 
 /**
+ * CN-03/CN-04 闸门：落盘文件必须同时满足「正片 + 画质 + 字幕 + 音轨 + 可读流」。
+ *  - 探测不可用 → 无法确认 → 拒绝（fail-closed）；
+ *  - 音轨：探测到 ≥1 条，或证据显示原生中文对白（国产片）才算有音轨证据；
+ *  - 字幕：国产片原生中文对白可免中字；其它必须有中字证据（内封/外挂/文件名标记）。
+ */
+export function mediaVerificationAllowsUpgrade(input: {
+  verification: LandedMediaVerification | null;
+  nativeChineseAudio: boolean;
+  chineseSubtitleRequired?: boolean;
+}): { ok: boolean; reason: string } {
+  const v = input.verification;
+  if (!v) return { ok: false, reason: "media_verification_unavailable" };
+  if (!v.ok) return { ok: false, reason: v.reason || "media_verification_failed" };
+  const hasAudio =
+    (typeof v.audioTracks === "number" && v.audioTracks >= 1) ||
+    v.chineseAudio === true ||
+    input.nativeChineseAudio;
+  if (!hasAudio) return { ok: false, reason: "audio_track_unverified" };
+  const subtitleRequired = input.chineseSubtitleRequired ?? !input.nativeChineseAudio;
+  if (subtitleRequired && v.chineseSubtitle !== true) {
+    return { ok: false, reason: "chinese_subtitle_missing" };
+  }
+  return { ok: true, reason: "media_verified" };
+}
+
+/**
  * 执行本轮 allow_upgrade 决策。每季每轮最多 1 次额外转存；逐集失败隔离（一集失败不影响其它集）。
  * 重入幂等：主盘已是最佳时 `landedQualityProvesUpgrade` 会拒绝，不会重复转存。
  */
@@ -137,6 +225,8 @@ export async function executePrimaryUpgrades(input: {
   primaryStorageId: string;
   ports: UpgradeExecutionPorts;
   maxTransfers?: number;
+  /** 该作品是否原生中文对白（TMDB origin_country 含 CN）——决定音轨/字幕门槛。 */
+  nativeChineseAudio?: boolean;
 }): Promise<UpgradeExecutionResult> {
   const limit = input.maxTransfers ?? MAX_EXTRA_PRIMARY_TRANSFERS_PER_SEASON;
   let transfersUsed = 0;
@@ -164,11 +254,13 @@ export async function executePrimaryUpgrades(input: {
         reason: "upgrade_decision_allowed",
         candidateRef: decision.candidateRef,
       });
+      // 「发起即占」：先记账再 await，转存请求一旦发出（哪怕抛错/结果不明）就占额度，
+      // 失败不追加试转（CN-04 预算条款）。
+      transfersUsed += 1;
       const transfer = await input.ports.transferToStaging({
         episodeCode: decision.episodeCode,
         candidateRef: decision.candidateRef,
       });
-      transfersUsed += 1;
       if (!transfer.ok) {
         items.push({ ...base, phase: "failed", reason: transfer.reason ?? "transfer_failed" });
         await input.ports.saveCheckpoint({
@@ -243,6 +335,31 @@ export async function executePrimaryUpgrades(input: {
           episodeCode: decision.episodeCode,
           phase: "failed",
           reason: probe.reason ?? "not_playable",
+          candidateRef: decision.candidateRef,
+          toFileId: move.toFileId,
+        });
+        await input.ports.cleanupStaging();
+        continue;
+      }
+
+      // 字幕 / 音轨复核（CN-03 原条款：不能只靠文件名画质 + Range 可读就落库）。
+      const media = input.ports.verifyMedia
+        ? await input.ports.verifyMedia({
+            fileId: move.toFileId,
+            name: landed.name,
+            episodeCode: decision.episodeCode,
+          })
+        : null;
+      const mediaGate = mediaVerificationAllowsUpgrade({
+        verification: media,
+        nativeChineseAudio: input.nativeChineseAudio ?? false,
+      });
+      if (!mediaGate.ok) {
+        items.push({ ...base, phase: "failed", reason: mediaGate.reason, toFileId: move.toFileId });
+        await input.ports.saveCheckpoint({
+          episodeCode: decision.episodeCode,
+          phase: "failed",
+          reason: mediaGate.reason,
           candidateRef: decision.candidateRef,
           toFileId: move.toFileId,
         });

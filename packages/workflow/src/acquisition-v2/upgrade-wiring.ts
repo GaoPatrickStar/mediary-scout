@@ -29,6 +29,13 @@ export interface SeasonPrimaryUpgradeWiringInput {
   /** 本轮的审计事件（含 `upgrade_decision`）。 */
   runAuditEvents?: readonly AuditEvent[];
   probePlayable?: (input: { url: string }) => Promise<{ playable: boolean; reason?: string }>;
+  /** 容器级媒体探测（可选；镜像里没有 ffprobe，缺省时走文件名/外挂字幕/原生对白证据）。 */
+  probeMedia?: (input: {
+    fileId: string;
+    name: string;
+  }) => Promise<{ audioTracks?: number; chineseAudio?: boolean; chineseSubtitle?: boolean } | null>;
+  /** 该作品是否原生中文对白（TMDB origin_country 含 CN）：国产片免中字门槛。 */
+  nativeChineseAudio?: boolean;
   protectedEpisodes?: readonly string[] | "unknown";
 }
 
@@ -135,6 +142,48 @@ export async function runSeasonPrimaryUpgradeWiring(
         return { moved: false, reason: "move_failed" };
       }
     },
+    verifyMedia: async ({ fileId, name, episodeCode }) => {
+      // 1) 容器探测（若调用方提供）。
+      let probed: { audioTracks?: number; chineseAudio?: boolean; chineseSubtitle?: boolean } | null = null;
+      if (input.probeMedia) {
+        try {
+          probed = await input.probeMedia({ fileId, name });
+        } catch {
+          probed = null;
+        }
+      }
+      const evidenceFrom: string[] = [];
+      const lower = name.toLowerCase();
+      // 2) 文件名证据：音轨编码 / 中文标记。
+      const hasAudioCodec = /(aac|ac3|eac3|dts|flac|truehd|ddp|opus|mp3)/.test(lower);
+      const chineseMarker = /(中字|中英|双语|国语|简繁|chs|cht|\bgb\b|\bbig5\b)/.test(lower);
+      if (hasAudioCodec) evidenceFrom.push("filename_audio_codec");
+      if (chineseMarker) evidenceFrom.push("filename_chinese_marker");
+      if (input.nativeChineseAudio) evidenceFrom.push("origin_cn_native_audio");
+      // 3) 同目录外挂字幕（中文字幕文件名）。
+      let externalChineseSub = false;
+      try {
+        const tree = await primaryExecutor.listTree({ directoryId: seasonDirId, maxDepth: 1 });
+        externalChineseSub = tree.some((file) => {
+          const path = file.path ?? "";
+          if (!/\.(srt|ass|ssa|sub|vtt)$/i.test(path)) return false;
+          if (!fileMatchesEpisode(path.split("/").pop() ?? path, episodeCode, input.season.seasonNumber)) return false;
+          return /(中|chs|cht|zh|简|繁)/i.test(path);
+        });
+      } catch {
+        externalChineseSub = false;
+      }
+      if (externalChineseSub) evidenceFrom.push("external_chinese_subtitle");
+      if (probed) evidenceFrom.push("container_probe");
+      return {
+        ok: true,
+        reason: "media_verified",
+        ...(probed?.audioTracks === undefined ? {} : { audioTracks: probed.audioTracks }),
+        chineseAudio: probed?.chineseAudio ?? (chineseMarker || input.nativeChineseAudio === true),
+        chineseSubtitle: probed?.chineseSubtitle ?? (chineseMarker || externalChineseSub),
+        evidenceFrom,
+      };
+    },
     verifyPlayable: async ({ fileId }) => {
       if (!input.probePlayable) return { playable: false, reason: "no_playback_probe" };
       if (typeof primaryExecutor.getDownloadUrl !== "function") {
@@ -200,6 +249,7 @@ export async function runSeasonPrimaryUpgradeWiring(
     decisions,
     primaryStorageId,
     ports,
+    nativeChineseAudio: input.nativeChineseAudio ?? false,
   });
   return { executed, auditEvents };
 }

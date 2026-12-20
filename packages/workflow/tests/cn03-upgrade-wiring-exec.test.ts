@@ -148,6 +148,7 @@ describe("CN-03 实际升级 — 生产接线", () => {
         },
       ],
       probePlayable: async () => ({ playable: true }),
+      nativeChineseAudio: true,
     });
     expect(result.executed.transfersUsed).toBe(1);
     expect(result.executed.items[0]).toMatchObject({ episodeCode: "S01E205", phase: "done", reason: "upgraded" });
@@ -176,6 +177,7 @@ describe("CN-03 实际升级 — 生产接线", () => {
       ],
       protectedEpisodes: "unknown",
       probePlayable: async () => ({ playable: true }),
+      nativeChineseAudio: true,
     });
     expect(result.executed.items).toEqual([]);
     expect(calls.transfer).toBe(0);
@@ -197,6 +199,7 @@ describe("CN-03 实际升级 — 生产接线", () => {
       ],
       protectedEpisodes: ["S01E205"],
       probePlayable: async () => ({ playable: true }),
+      nativeChineseAudio: true,
     });
     expect(result.executed.items).toEqual([]);
     expect(calls.transfer).toBe(0);
@@ -229,10 +232,80 @@ describe("CN-03 实际升级 — 生产接线", () => {
         { type: "upgrade_decision", message: "x", data: { decisions: [{ episodeCode: "S01E205", verdict: "allow_upgrade", candidateRef: "cand_123_4k", reason: "r" }] } },
       ],
       probePlayable: async () => ({ playable: false, reason: "http_403" }),
+      nativeChineseAudio: true,
     });
     expect(result.executed.items[0]).toMatchObject({ phase: "failed", reason: "http_403" });
     const copies = await repository.listEpisodeCopies!(SEASON_ID);
     const row = copies.find((c) => c.episodeCode === "S01E205" && c.storageId === PRIMARY)!;
     expect(row.fileIds).toEqual(["old-205-1080"]);
+  });
+  it("非国产片：落盘文件没有中字/音轨证据 → 不写库（保留原映射）", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    await repository.upsertEpisodeCopies!([
+      {
+        trackedSeasonId: SEASON_ID,
+        episodeCode: "S01E205",
+        storageId: PRIMARY,
+        fileIds: ["old-205-1080"],
+        sizeBytes: 547_000_000,
+        quality: q1080,
+        runId: "run-old",
+        recordedAt: "2026-12-19T15:30:00.000Z",
+      },
+    ]);
+    const { executor } = makeExecutor();
+    const result = await runSeasonPrimaryUpgradeWiring({
+      season,
+      runId: "run-upgrade-5",
+      now: () => "2026-12-20T00:00:00.000Z",
+      primaryStorageId: PRIMARY,
+      drives: [drive(executor)],
+      repository,
+      resourceSnapshots: [snapshot],
+      runAuditEvents: [
+        { type: "upgrade_decision", message: "x", data: { decisions: [{ episodeCode: "S01E205", verdict: "allow_upgrade", candidateRef: "cand_123_4k", reason: "r" }] } },
+      ],
+      probePlayable: async () => ({ playable: true }),
+      nativeChineseAudio: false,
+    });
+    // 文件名既没有音轨编码也没有中字标记 → 先卡在音轨无法证实（都不会写库）。
+    expect(result.executed.items[0]).toMatchObject({ phase: "failed", reason: "audio_track_unverified" });
+    const copies = await repository.listEpisodeCopies!(SEASON_ID);
+    const row = copies.find((c) => c.episodeCode === "S01E205" && c.storageId === PRIMARY)!;
+    expect(row.fileIds).toEqual(["old-205-1080"]);
+  });
+
+  it("非国产片：落盘文件名带中字 → 通过字幕/音轨闸门并写库", async () => {
+    const repository = new InMemoryWorkflowRepository();
+    await repository.upsertEpisodeCopies!([
+      {
+        trackedSeasonId: SEASON_ID,
+        episodeCode: "S01E205",
+        storageId: PRIMARY,
+        fileIds: ["old-205-1080"],
+        sizeBytes: 547_000_000,
+        quality: q1080,
+        runId: "run-old",
+        recordedAt: "2026-12-19T15:30:00.000Z",
+      },
+    ]);
+    const { executor } = makeExecutor({
+      landedName: "凡人修仙传.S01E205.2020.2160p.WEB-DL.H265.AAC.中英双字.mkv",
+    });
+    const result = await runSeasonPrimaryUpgradeWiring({
+      season,
+      runId: "run-upgrade-6",
+      now: () => "2026-12-20T00:00:00.000Z",
+      primaryStorageId: PRIMARY,
+      drives: [drive(executor)],
+      repository,
+      resourceSnapshots: [snapshot],
+      runAuditEvents: [
+        { type: "upgrade_decision", message: "x", data: { decisions: [{ episodeCode: "S01E205", verdict: "allow_upgrade", candidateRef: "cand_123_4k", reason: "r" }] } },
+      ],
+      probePlayable: async () => ({ playable: true }),
+      nativeChineseAudio: false,
+    });
+    expect(result.executed.items[0]).toMatchObject({ phase: "done", reason: "upgraded" });
   });
 });

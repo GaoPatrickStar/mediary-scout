@@ -59,7 +59,10 @@ import {
   runSeasonDriveReturnWiring,
 } from "./acquisition-v2/drive-return-wiring.js";
 import { MAX_EXTRA_PRIMARY_TRANSFERS_PER_SEASON } from "./acquisition-v2/drive-return.js";
-import { primaryUpgradeEnabled } from "./acquisition-v2/upgrade-executor.js";
+import {
+  primaryUpgradeEnabled,
+  primaryUpgradeTransferBudget,
+} from "./acquisition-v2/upgrade-executor.js";
 import { runSeasonPrimaryUpgradeWiring } from "./acquisition-v2/upgrade-wiring.js";
 import {
   createLocalSubtitleLandingPort,
@@ -931,12 +934,16 @@ async function persistSingleSeason(input: {
   // CN-03 v1.3: 用户已授权「开启实际升级」——把本轮 allow_upgrade 决策落成真实主盘升级。
   // 与 CN-02 回归共享「每季每轮最多 1 次额外转存」上限（不叠加）；开关
   // MEDIARY_SCOUT_PRIMARY_UPGRADE=0 可立即回退成只审计。逐集失败隔离，旧文件不删。
+  const upgradeSeason = { tmdbId: input.title.tmdbId, seasonNumber: seasonResult.season.seasonNumber };
   let upgradeEvents: AuditEvent[] = [];
-  if (primaryUpgradeEnabled()) {
-    // 只有回归实际执行了转存才占额度；开关关闭时 plan 只是只读计划，不消耗预算。
-    const usedByReturn =
-      driveReturnRecycleEnabled() && returnResult ? returnResult.plan.extraTransfersUsed : 0;
-    const remaining = Math.max(0, MAX_EXTRA_PRIMARY_TRANSFERS_PER_SEASON - usedByReturn);
+  if (primaryUpgradeEnabled(process.env, upgradeSeason)) {
+    // 预算共享（CN-02 回归 + CN-03 升级 = 每季每轮 1 次）：回归异常（null，结果不明）
+    // 按用满算 → 升级没额度；回收开关关闭时回归只是只读计划 → 不占额度。
+    const remaining = primaryUpgradeTransferBudget({
+      recycleEnabled: driveReturnRecycleEnabled(),
+      returnKnown: returnResult !== null,
+      returnExtraTransfersUsed: returnResult?.plan.extraTransfersUsed ?? 0,
+    });
     if (remaining > 0) {
       const upgradeRun = await runSeasonPrimaryUpgradeWiring({
         season: seasonResult.season,
@@ -948,6 +955,8 @@ async function persistSingleSeason(input: {
         resourceSnapshots: input.bridged.resourceSnapshots,
         runAuditEvents: input.bridged.auditEvents,
         probePlayable: ({ url }: { url: string }) => rangeProbePlayable({ url }),
+        // 国产片（TMDB origin_country 含 CN）原生中文对白 → 免中字门槛；其它必须有中字证据。
+        nativeChineseAudio: (input.title.originCountries ?? []).includes("CN"),
         ...(protectedEpisodes === undefined ? {} : { protectedEpisodes }),
       }).catch(() => null);
       upgradeEvents = upgradeRun?.auditEvents ?? [];
