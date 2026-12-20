@@ -66,6 +66,48 @@ if [ -n "$DIRTY_WORKTREE" ]; then
   fi
 fi
 
+# Approved-SHA gate (2026-12-20): the branch itself can carry unreviewed product code
+# (a feature commit pushed to the deploy branch): the worktree is clean and the route
+# table is unchanged, so neither earlier gate catches it. `refs/release/approved` marks
+# the exact commit signed off for release (advanced by the lead after review); any commit
+# in `<approved>..HEAD` that touches NON-test product files under apps/ or packages/
+# aborts the deploy. DEPLOY_ALLOW_UNREVIEWED=1 downgrades it to a warning.
+APPROVED_SHA="$(git rev-parse -q --verify 'refs/release/approved^{commit}' 2>/dev/null || true)"
+if [ -z "$APPROVED_SHA" ]; then
+  if [ "${DEPLOY_ALLOW_UNREVIEWED:-0}" = "1" ]; then
+    echo "==> WARNING: 未设置 refs/release/approved（DEPLOY_ALLOW_UNREVIEWED=1，跳过已批准 SHA 检查）"
+  else
+    echo "==> ERROR: 未设置 git ref refs/release/approved，无法确认 HEAD 已通过复审，已中止。"
+    echo "    复审签字后由负责人推进：git update-ref refs/release/approved <approved-sha>"
+    echo "    （或显式设置 DEPLOY_ALLOW_UNREVIEWED=1 跳过本检查）"
+    exit 1
+  fi
+else
+  APPROVED_SHORT="$(git rev-parse --short=12 "$APPROVED_SHA" 2>/dev/null || printf '%s' "$APPROVED_SHA")"
+  UNREVIEWED=""
+  for c in $(git rev-list "${APPROVED_SHA}..HEAD" -- apps packages 2>/dev/null || true); do
+    PROD_FILES="$(git diff-tree --no-commit-id --name-only -r "$c" -- apps packages 2>/dev/null \
+      | grep -Ev '(^|/)(tests?|__tests__|fixtures)/|\.(test|spec)\.[cm]?[jt]sx?$' || true)"
+    if [ -n "$PROD_FILES" ]; then
+      UNREVIEWED="${UNREVIEWED}${c}
+"
+    fi
+  done
+  if [ -n "$UNREVIEWED" ]; then
+    if [ "${DEPLOY_ALLOW_UNREVIEWED:-0}" = "1" ]; then
+      echo "==> WARNING: HEAD 含复审基线之后的产品代码提交（DEPLOY_ALLOW_UNREVIEWED=1，继续构建）："
+      for c in $UNREVIEWED; do git log -1 --format='    %h %s' "$c"; done
+    else
+      echo "==> ERROR: HEAD 含复审基线 refs/release/approved（${APPROVED_SHORT}）之后的产品代码提交，已中止："
+      for c in $UNREVIEWED; do git log -1 --format='    %h %s' "$c"; done
+      echo "    请先复审并推进 refs/release/approved，或显式设置 DEPLOY_ALLOW_UNREVIEWED=1 跳过本检查。"
+      exit 1
+    fi
+  else
+    echo "==> Approved-SHA OK: 复审基线 ${APPROVED_SHORT} 之后无未复审的产品代码改动。"
+  fi
+fi
+
 echo "==> Building web at commit ${GIT_SHA}"
 # compose reads build.args GIT_SHA=${GIT_SHA} from the exported env above — no need to
 # pass --build-arg. No --no-cache either: the GIT_SHA cache-bust already forces the
