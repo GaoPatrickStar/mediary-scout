@@ -1009,8 +1009,12 @@ async function loadResolvedVarietyExtras(input: {
     const storage = state.connectedStorageId ? input.storagesById.get(state.connectedStorageId) : undefined;
     const directoryId = state.season.storageDirectoryId;
     if (!storage || !directoryId) continue;
+    // Extras 依赖网盘目录树：先看缓存，冷的时候（或并发被限流直接返回 null 时）重试几次
+    // 再放弃。只试一次的话，一次 shed 就会让这一季的加更/花絮静默消失，而这份"残缺目录"
+    // 还会被 catalog cache 缓存住，看起来就像附加内容被删了。
     let tree = await input.listDirectoryTree({ storage, directoryId, maxDepth: 1, cacheOnly: true }).catch(() => null);
-    if (!tree || tree.length === 0) {
+    for (let attempt = 0; (!tree || tree.length === 0) && attempt < 3; attempt += 1) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
       tree = await input.listDirectoryTree({ storage, directoryId, maxDepth: 1 }).catch(() => null);
     }
     if (!tree || tree.length === 0) continue;
