@@ -1935,8 +1935,9 @@ export async function resolveJevJudge(
     baseUrl: cfg.baseUrl,
     ...(cfg.modelId ? { model: cfg.modelId } : {}),
     // Ark System One slows down badly on a 150-question batch (30s+ measured) while 100
-    // answers in ~1.5s; give it smaller chunks and a wider ceiling than OpenRouter's 8s.
-    ...(ark ? { chunkSize: 100, timeoutMs: 20_000 } : {}),
+    // answers in ~1.5s; give it smaller chunks and a much wider ceiling (300s) than
+    // OpenRouter's 8s — the 150-batch outlier shows Ark can stall for half a minute.
+    ...(ark ? { chunkSize: 100, timeoutMs: 300_000 } : {}),
   });
 }
 
