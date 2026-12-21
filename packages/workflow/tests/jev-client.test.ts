@@ -45,6 +45,23 @@ describe("createJevJudge", () => {
     expect("failedChunks" in res).toBe(false);
   });
 
+  it("chunkSize 可调：Ark 端点用更小的批（默认 150 在方舟上会超时）", async () => {
+    const captured: Captured[] = [];
+    const judge = createJevJudge({
+      apiKey: "ark-key",
+      baseUrl: "http://172.21.0.1:3426/v1/magpie/native/volcengine/api/v1/systemone",
+      model: "doubao-seed-2-1-lite-260915",
+      chunkSize: 2,
+      fetchImpl: fetchReturning((b) => Object.fromEntries(Object.keys(b.state.candidates).map((k) => [k, 0.8])), captured),
+    });
+    const res = await judge.judgeCandidates({
+      target: { kind: "tv", title: "t", aliases: [] },
+      candidates: Array.from({ length: 5 }, (_, i) => ({ id: `id${i}`, title: `t${i}` })),
+    });
+    expect(captured).toHaveLength(3);
+    expect(Object.keys(res.scores)).toHaveLength(5);
+  });
+
   it("Ark System One 端点：透传自定义 model 并带 ark-beta-systemone-api 头", async () => {
     const captured: Captured[] = [];
     const judge = createJevJudge({

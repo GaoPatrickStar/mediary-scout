@@ -23,6 +23,10 @@ export interface JevClientConfig {
   /** Model id sent in the body (default JEV_MODEL). Volcengine Ark System One wants
    *  its bare model id, e.g. `doubao-seed-2-1-lite-260915`. */
   model?: string;
+  /** Candidates per request (default JEV_CHUNK_SIZE=150). Ark System One gets slow on
+   *  a 150-question batch (measured 30s+ once) while 100 answers in ~1.5s — the caller
+   *  lowers this for that endpoint. */
+  chunkSize?: number;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
@@ -144,9 +148,10 @@ export function createJevJudge(config: JevClientConfig): JevJudge {
   return {
     async judgeCandidates(input) {
       if (input.candidates.length === 0) return { scores: {}, model };
+      const chunkSize = config.chunkSize && config.chunkSize > 0 ? Math.floor(config.chunkSize) : JEV_CHUNK_SIZE;
       const chunks: JevJudgeInput[] = [];
-      for (let i = 0; i < input.candidates.length; i += JEV_CHUNK_SIZE) {
-        chunks.push({ target: input.target, candidates: input.candidates.slice(i, i + JEV_CHUNK_SIZE) });
+      for (let i = 0; i < input.candidates.length; i += chunkSize) {
+        chunks.push({ target: input.target, candidates: input.candidates.slice(i, i + chunkSize) });
       }
       // allSettled, not all: a single 429'd chunk must not throw away the chunks that
       // answered. Unscored candidates are kept by the provider, so a partial result costs
