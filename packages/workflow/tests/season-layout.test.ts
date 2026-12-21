@@ -37,7 +37,7 @@ describe("seasonLayoutOverride", () => {
   it("registers 现在就出发 S3 and S4 at 20 official episodes", () => {
     expect(seasonLayoutOverride(231620, 3)?.officialEpisodeCount).toBe(20);
     expect(seasonLayoutOverride(231620, 4)?.officialEpisodeCount).toBe(20);
-    expect(seasonLayoutOverrideKeys()).toEqual(["231620_s3", "231620_s4"]);
+    expect(seasonLayoutOverrideKeys()).toEqual(["112732_s5", "231620_s3", "231620_s4"]);
   });
 
   it("returns undefined for un-mapped seasons and bad input", () => {

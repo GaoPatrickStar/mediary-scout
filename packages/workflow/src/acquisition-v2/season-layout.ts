@@ -36,6 +36,11 @@ const SEASON_LAYOUT_OVERRIDES: Record<string, SeasonLayoutOverride> = {
     note: "现在就出发 S3：第1–10期上/下共 20 集正片（TheTVDB/WeTV/豆瓣一致，2025-12-28 收官）；TMDB 的 E21–E47、E60–E72 是占位集；加更/花絮/先导属附加内容。",
     verifiedAt: "2026-12-20",
   },
+  "112732_s5": {
+    officialEpisodeCount: 24,
+    note: "哈哈哈哈哈 S5：第1–12期上/下共 24 集正片（TMDB 最后有日期的一集 E24 第12期下·2025五哈毕业歌会，2025-06-29 收官）；TMDB 的 E25–E36 是无日期占位集。",
+    verifiedAt: "2026-12-21",
+  },
   "231620_s4": {
     officialEpisodeCount: 20,
     note: "现在就出发 S4：第1–10期上/下共 20 集正片（TMDB last_episode_to_air=S04E20 / 2026-12-13 收官，TheTVDB 同）；TMDB 的 E21–E51 全是占位集；加更/花絮特辑/先导片/特别加更走 variety-extras（Season 0）。",
