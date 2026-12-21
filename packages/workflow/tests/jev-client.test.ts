@@ -45,6 +45,33 @@ describe("createJevJudge", () => {
     expect("failedChunks" in res).toBe(false);
   });
 
+  it("Ark System One 端点：透传自定义 model 并带 ark-beta-systemone-api 头", async () => {
+    const captured: Captured[] = [];
+    const judge = createJevJudge({
+      apiKey: "ark-key",
+      baseUrl: "http://172.21.0.1:3426/v1/magpie/native/volcengine/api/v1/systemone",
+      model: "doubao-seed-2-1-lite-260915",
+      fetchImpl: fetchReturning(() => ({ c0: 0.9 }), captured),
+    });
+    const res = await judge.judgeCandidates({
+      target: { kind: "tv", title: "剑来", aliases: [] },
+      candidates: [{ id: "a", title: "剑来 S01 全集" }],
+    });
+    expect(captured[0]!.body.model).toBe("doubao-seed-2-1-lite-260915");
+    const headers = captured[0]!.init.headers as Record<string, string>;
+    expect(headers["ark-beta-systemone-api"]).toBe("true");
+    expect(res.scores).toEqual({ a: 0.9 });
+  });
+
+  it("非 Ark 端点不发 ark-beta 头，模型仍是 jev-latest", async () => {
+    const captured: Captured[] = [];
+    const judge = createJevJudge({ apiKey: "k", fetchImpl: fetchReturning(() => ({ c0: 0.5 }), captured) });
+    await judge.judgeCandidates({ target: { kind: "tv", title: "t", aliases: [] }, candidates: [{ id: "a", title: "x" }] });
+    const headers = captured[0]!.init.headers as Record<string, string>;
+    expect(headers["ark-beta-systemone-api"]).toBeUndefined();
+    expect(captured[0]!.body.model).toBe("jev-latest");
+  });
+
   it("chunks candidates beyond JEV_CHUNK_SIZE into parallel requests and merges scores/usage", async () => {
     const captured: Captured[] = [];
     const judge = createJevJudge({ apiKey: "k", fetchImpl: fetchReturning((b) => Object.fromEntries(Object.keys(b.state.candidates).map((k) => [k, 0.8])), captured) });

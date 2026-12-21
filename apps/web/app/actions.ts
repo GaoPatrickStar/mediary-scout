@@ -932,6 +932,9 @@ export async function clearHaisouConfigAction(): Promise<PushSettingsActionResul
 export async function saveJevConfigAction(input: {
   apiKey: string;
   baseUrl: string;
+  /** Optional model id (blank = endpoint default jev-latest). Ark System One wants
+   *  its bare id, e.g. `doubao-seed-2-1-lite-260915`. */
+  modelId?: string;
 }): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
@@ -948,6 +951,7 @@ export async function saveJevConfigAction(input: {
       JEV_PROBED_FOR_SETTING_KEY,
       jevConfigFingerprint,
       JEV_MODEL_SETTING_KEY,
+      JEV_MODEL_ID_SETTING_KEY,
     } = await import("../lib/workflow-runtime");
     const { probeJev, validateJevBaseUrlFormat } = await import("../lib/jev-probe");
     const repository = getWorkflowRepository();
@@ -986,17 +990,20 @@ export async function saveJevConfigAction(input: {
     }
     // 存之前真打一次:一个打不通的 key 被保存后,预筛会在每次搜索上静默 fail-open,
     // 用户以为开了其实从没生效 —— 与 PanSou 自建源「活了 6 天」是同一种病。
-    const probe = await probeJev({ apiKey, baseUrl });
+    const typedModel = (input.modelId ?? "").trim();
+    const modelId = typedModel || effective.modelId || "";
+    const probe = await probeJev({ apiKey, baseUrl, ...(modelId ? { model: modelId } : {}) });
     if (!probe.ok) return { success: false, message: probe.message };
     // 只写用户**这次真输入**的内容:留空的 key 不重写(全局/env 的 key 不会被
     // 复制进 account 行),留空的 URL 写 ""=无覆盖(同 Prowlarr),否则今天的默认
     // 端点会被冻进 DB,日后改 env JEV_BASE_URL 也推不动它。
     if (typedKey) await repository.setAccountSetting(accountId, JEV_API_KEY_SETTING_KEY, typedKey);
     await repository.setAccountSetting(accountId, JEV_BASE_URL_SETTING_KEY, typedUrl);
+    await repository.setAccountSetting(accountId, JEV_MODEL_ID_SETTING_KEY, typedModel);
     await repository.setAccountSetting(accountId, JEV_HEALTH_SETTING_KEY, "ok");
     // 记下这次探活的是哪套 key/URL:之后 env 换了 key 或端点挪了,读取端就把 "ok"
     // 当成未测(见 getJevConfig),而不是顶着旧结论让每次搜索静默 fail-open。
-    await repository.setAccountSetting(accountId, JEV_PROBED_FOR_SETTING_KEY, jevConfigFingerprint(apiKey, baseUrl));
+    await repository.setAccountSetting(accountId, JEV_PROBED_FOR_SETTING_KEY, jevConfigFingerprint(apiKey, baseUrl, modelId));
     await repository.setAccountSetting(accountId, JEV_MODEL_SETTING_KEY, probe.model);
     await repository.setAccountSetting(accountId, JEV_PREFILTER_ENABLED_SETTING_KEY, "1");
     return { success: true, message: `已连通（${probe.model}）` };
@@ -1017,10 +1024,11 @@ export async function clearJevConfigAction(): Promise<PushSettingsActionResult> 
       JEV_PREFILTER_ENABLED_SETTING_KEY,
       JEV_PROBED_FOR_SETTING_KEY,
       JEV_MODEL_SETTING_KEY,
+      JEV_MODEL_ID_SETTING_KEY,
     } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
     const accountId = await getCurrentAccountId();
-    for (const key of [JEV_API_KEY_SETTING_KEY, JEV_BASE_URL_SETTING_KEY, JEV_HEALTH_SETTING_KEY, JEV_PROBED_FOR_SETTING_KEY, JEV_MODEL_SETTING_KEY]) {
+    for (const key of [JEV_API_KEY_SETTING_KEY, JEV_BASE_URL_SETTING_KEY, JEV_HEALTH_SETTING_KEY, JEV_PROBED_FOR_SETTING_KEY, JEV_MODEL_SETTING_KEY, JEV_MODEL_ID_SETTING_KEY]) {
       await repository.setAccountSetting(accountId, key, "");
     }
     // A blank account row means "inherit" (account → global): blanking `enabled` too

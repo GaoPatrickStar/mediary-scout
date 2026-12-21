@@ -41,6 +41,43 @@ describe("probeJev", () => {
     expect(Object.keys(seen[0]!.body.questions as Record<string, unknown>)).toEqual(["probe"]);
   });
 
+  it("Ark System One：模型 ID 透传，并带 ark-beta-systemone-api 头", async () => {
+    const seen: { headers: Record<string, string>; body: Record<string, unknown> }[] = [];
+    const r = await probeJev(
+      {
+        apiKey: "ark-key",
+        baseUrl: "http://172.21.0.1:3426/v1/magpie/native/volcengine/api/v1/systemone",
+        model: "doubao-seed-2-1-lite-260915",
+      },
+      {
+        fetchImpl: (async (url: string, init: RequestInit) => {
+          seen.push({
+            headers: init.headers as Record<string, string>,
+            body: JSON.parse(String(init.body)) as Record<string, unknown>,
+          });
+          return (ok as unknown as (u: string, i: RequestInit) => Promise<Response>)(url, init);
+        }) as unknown as typeof fetch,
+      },
+    );
+    expect(r).toEqual({ ok: true, model: "typesafe/jev-1.13" });
+    expect(seen[0]!.body.model).toBe("doubao-seed-2-1-lite-260915");
+    expect(seen[0]!.headers["ark-beta-systemone-api"]).toBe("true");
+  });
+
+  it("非 Ark 端点不带 ark-beta 头", async () => {
+    const seen: Record<string, string>[] = [];
+    await probeJev(
+      { apiKey: "k", baseUrl: "https://openrouter.ai/api/alpha/decisions" },
+      {
+        fetchImpl: (async (url: string, init: RequestInit) => {
+          seen.push(init.headers as Record<string, string>);
+          return (ok as unknown as (u: string, i: RequestInit) => Promise<Response>)(url, init);
+        }) as unknown as typeof fetch,
+      },
+    );
+    expect(seen[0]!["ark-beta-systemone-api"]).toBeUndefined();
+  });
+
   it("401 → auth_failed with a user-facing message (no key echoed)", async () => {
     const r = await probeJev(
       { apiKey: "sk-SECRET", baseUrl: "https://x" },

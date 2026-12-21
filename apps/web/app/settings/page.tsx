@@ -87,6 +87,7 @@ import {
   JEV_API_KEY_SETTING_KEY,
   JEV_BASE_URL_SETTING_KEY,
   JEV_MODEL_SETTING_KEY,
+  JEV_MODEL_ID_SETTING_KEY,
   PANSOU_BASE_URL_SETTING_KEY,
   PANSOU_HEALTH_SETTING_KEY,
   resolveGlobalWorkspace,
@@ -427,6 +428,7 @@ async function LlmConfigSection() {
   // …and blank resolves to THIS (instance → env → OpenRouter), shown as the placeholder.
   const jevInheritedBaseUrl = await getJevInheritedBaseUrl();
   const jevModel = (await repository.getSetting(JEV_MODEL_SETTING_KEY))?.trim() || null;
+  const jevModelIdOverride = (await repository.getOwnSetting?.(JEV_MODEL_ID_SETTING_KEY))?.trim() ?? "";
   const memoryEnabled = await isAgentMemoryEnabled(getWorkflowRepository(), accountId);
   const globalMemories = await listMemoriesForUi(getWorkflowRepository(), accountId, { scope: "global" });
   const memoryDriveLabel = await driveLabelerFor(getWorkflowRepository(), accountId);
@@ -511,7 +513,7 @@ async function LlmConfigSection() {
               <a href="https://console.typesafe.ai/keys" target="_blank" rel="noopener noreferrer">
                 TypeSafe 官方 <ExternalLink size={12} style={{ verticalAlign: "-1px" }} />
               </a>
-              。用官方 Key 时把 Base URL 填为 https://api.typesafe.ai/v1/systemone；留空则沿用实例配置的地址（框内灰字，都未配置时为 OpenRouter 的 decisions 端点）。
+              。用官方 Key 时把 Base URL 填为 https://api.typesafe.ai/v1/systemone；用火山方舟 System One 时填 Magpie 的 /v1/magpie/native/volcengine/api/v1/systemone 并把模型填为 doubao-seed-2-1-lite-260915；留空则沿用实例配置的地址（框内灰字，都未配置时为 OpenRouter 的 decisions 端点）。
             </p>
           </>
         }
@@ -519,6 +521,7 @@ async function LlmConfigSection() {
         <JevPrefilterForm
           baseUrl={jevBaseUrlOverride}
           inheritedBaseUrl={jevInheritedBaseUrl}
+          modelId={jevModelIdOverride}
           apiKeySet={Boolean(jev.apiKey)}
           enabled={jev.enabled}
           healthy={jev.health === "ok"}

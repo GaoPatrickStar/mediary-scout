@@ -1118,6 +1118,12 @@ describe("getJevConfig", () => {
     expect(cfg.health).toBe("ok");
   });
 
+  it("jevConfigFingerprint 把模型算进去（换模型 = 旧探活结论作废），留空则保持旧指纹", () => {
+    const base = jevConfigFingerprint("sk-1", "https://x/");
+    expect(jevConfigFingerprint("sk-1", "https://x/", "")).toBe(base);
+    expect(jevConfigFingerprint("sk-1", "https://x/", "doubao-seed-2-1-lite-260915")).not.toBe(base);
+  });
+
   it("jevConfigFingerprint is stable, short, and never contains the key", () => {
     const f = jevConfigFingerprint("sk-or-secret-value", "https://x/");
     expect(f).toBe(jevConfigFingerprint("sk-or-secret-value", "https://x/"));

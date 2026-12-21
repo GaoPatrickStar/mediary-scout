@@ -16,6 +16,7 @@ import { runAction } from "../lib/run-action";
 export function JevPrefilterForm({
   baseUrl: initialBaseUrl,
   inheritedBaseUrl,
+  modelId: initialModelId,
   apiKeySet,
   enabled: initialEnabled,
   healthy,
@@ -23,6 +24,9 @@ export function JevPrefilterForm({
   baseUrl: string;
   /** Where a blank field resolves (instance → env → OpenRouter); shown as the placeholder. */
   inheritedBaseUrl: string;
+  /** Model id override (blank = endpoint default jev-latest). Ark System One wants its
+   *  bare id, e.g. `doubao-seed-2-1-lite-260915`. */
+  modelId: string;
   apiKeySet: boolean;
   enabled: boolean;
   healthy: boolean;
@@ -30,6 +34,7 @@ export function JevPrefilterForm({
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [baseUrl, setBaseUrl] = useState(initialBaseUrl);
+  const [modelId, setModelId] = useState(initialModelId);
   const [apiKey, setApiKey] = useState("");
   const [hasKey, setHasKey] = useState(apiKeySet);
   const [isHealthy, setIsHealthy] = useState(healthy);
@@ -51,7 +56,7 @@ export function JevPrefilterForm({
       // 必须 catch:server action 会 throw(demo 门禁、运行时错误、网络中断),
       // 不 catch 就是未处理 rejection,界面上什么都不变(见 runAction 注释)。
       const r = await runAction(
-        () => saveJevConfigAction({ apiKey, baseUrl }),
+        () => saveJevConfigAction({ apiKey, baseUrl, modelId }),
         (msg) => flash(`❌ ${msg}`),
       );
       if (!r.ok) return;
@@ -81,6 +86,7 @@ export function JevPrefilterForm({
         setIsHealthy(false);
         setEnabled(false);
         setBaseUrl("");
+        setModelId("");
         router.refresh();
       } else {
         flash(`❌ ${r.value.message ?? "清除失败"}`);
@@ -113,6 +119,17 @@ export function JevPrefilterForm({
           onChange={(event) => setBaseUrl(event.target.value)}
           placeholder={inheritedBaseUrl}
           aria-label="Jev Base URL"
+        />
+      </div>
+      <div className="push-field">
+        <label className="push-label">模型 ID（留空 = 端点默认 jev-latest；火山 System One 填 doubao-seed-2-1-lite-260915）</label>
+        <input
+          type="text"
+          className="setting-control"
+          value={modelId}
+          onChange={(event) => setModelId(event.target.value)}
+          placeholder="jev-latest"
+          aria-label="Jev 模型 ID"
         />
       </div>
       <div className="push-field">

@@ -20,8 +20,19 @@ export const JEV_TIMEOUT_MS = 8_000;
 export interface JevClientConfig {
   apiKey: string;
   baseUrl?: string;
+  /** Model id sent in the body (default JEV_MODEL). Volcengine Ark System One wants
+   *  its bare model id, e.g. `doubao-seed-2-1-lite-260915`. */
+  model?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+}
+
+/** True for endpoints that require the Ark System One beta header: Ark itself or
+ *  Magpie's native passthrough of it. OpenRouter / TypeSafe endpoints ignore it, but
+ *  only Ark's beta gate needs it — send it there and nowhere else. */
+export function needsArkSystemOneHeader(baseUrl: string): boolean {
+  const lower = baseUrl.trim().toLowerCase();
+  return lower.includes("volces.com") || lower.includes("/magpie/native/volcengine");
 }
 
 interface DecisionsResponse {
@@ -39,13 +50,14 @@ export function createJevJudge(config: JevClientConfig): JevJudge {
   const apiKey = config.apiKey.trim();
   // A whitespace-only baseUrl from a settings row must not POST to "" (same-origin).
   const baseUrl = config.baseUrl?.trim() || DEFAULT_JEV_BASE_URL;
+  const model = config.model?.trim() || JEV_MODEL;
   const fetchImpl = config.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   const timeoutMs = config.timeoutMs ?? JEV_TIMEOUT_MS;
 
   async function judgeChunk(input: JevJudgeInput): Promise<JevJudgeResult> {
     const keys = input.candidates.map((_, i) => `c${i}`);
     const body = {
-      model: JEV_MODEL,
+      model,
       state: {
         target: {
           title: input.target.title,
@@ -68,7 +80,11 @@ export function createJevJudge(config: JevClientConfig): JevJudge {
     try {
       response = await fetchImpl(baseUrl, {
         method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          ...(needsArkSystemOneHeader(baseUrl) ? { "ark-beta-systemone-api": "true" } : {}),
+        },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -119,7 +135,7 @@ export function createJevJudge(config: JevClientConfig): JevJudge {
     return {
       scores,
       nsfw,
-      model: typeof parsed.model === "string" ? parsed.model : JEV_MODEL,
+      model: typeof parsed.model === "string" ? parsed.model : model,
       ...(inputTokens === undefined ? {} : { inputTokens }),
       ...(cost === undefined ? {} : { cost }),
     };
@@ -127,7 +143,7 @@ export function createJevJudge(config: JevClientConfig): JevJudge {
 
   return {
     async judgeCandidates(input) {
-      if (input.candidates.length === 0) return { scores: {}, model: JEV_MODEL };
+      if (input.candidates.length === 0) return { scores: {}, model };
       const chunks: JevJudgeInput[] = [];
       for (let i = 0; i < input.candidates.length; i += JEV_CHUNK_SIZE) {
         chunks.push({ target: input.target, candidates: input.candidates.slice(i, i + JEV_CHUNK_SIZE) });

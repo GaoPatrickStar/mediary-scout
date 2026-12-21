@@ -5,7 +5,7 @@
  * silently failing" — that failure mode is exactly what fail-open would hide
  * (the 自建搜索源 that "worked" for 6 days is the same story).
  */
-import { JEV_MODEL } from "@media-track/workflow";
+import { JEV_MODEL, needsArkSystemOneHeader } from "@media-track/workflow";
 
 export type JevProbeFailure = "unreachable" | "auth_failed" | "http_error" | "not_jev";
 
@@ -16,22 +16,27 @@ export type JevProbeResult =
 const PROBE_TIMEOUT_MS = 8000;
 
 export async function probeJev(
-  config: { apiKey: string; baseUrl: string },
+  config: { apiKey: string; baseUrl: string; model?: string },
   options: { fetchImpl?: typeof fetch } = {},
 ): Promise<JevProbeResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
+  const model = config.model?.trim() || JEV_MODEL;
   try {
     const response = await fetchImpl(config.baseUrl.trim(), {
       method: "POST",
       // trim: a key pasted into a settings field carries a trailing newline and
       // undici rejects a header value containing one (same rule as jev-client).
-      headers: { Authorization: `Bearer ${config.apiKey.trim()}`, "Content-Type": "application/json" },
+      headers: {
+        Authorization: `Bearer ${config.apiKey.trim()}`,
+        "Content-Type": "application/json",
+        ...(needsArkSystemOneHeader(config.baseUrl) ? { "ark-beta-systemone-api": "true" } : {}),
+      },
       // One fixed noul question — the answer's VALUE is irrelevant, its shape is
       // the whole point: only a real decisions endpoint returns answers.probe.noul.
       body: JSON.stringify({
-        // The same constant jev-client sends: probing a model the client never
-        // asks for would certify an endpoint the real搜索 doesn't exercise.
-        model: JEV_MODEL,
+        // The same model jev-client sends: probing a model the client never asks
+        // for would certify an endpoint the real 搜索 doesn't exercise.
+        model,
         state: { candidate: "都挺好 2019 全46集 国语中字 1080P" },
         questions: { probe: { type: "noul", instructions: "`candidate` 是一个中文电视剧资源标题" } },
       }),
@@ -65,10 +70,10 @@ export async function probeJev(
         ok: false,
         reason: "not_jev",
         message:
-          "这个地址返回的不是 Jev decisions 响应（缺少 answers.probe.noul），未保存。Base URL 应指向 OpenRouter 的 /api/alpha/decisions 或 TypeSafe 的 /v1/systemone。",
+          "这个地址返回的不是 decisions 响应（缺少 answers.probe.noul），未保存。Base URL 应指向 OpenRouter 的 /api/alpha/decisions、TypeSafe 的 /v1/systemone，或火山方舟 System One（经 Magpie 的 /v1/magpie/native/volcengine/api/v1/systemone）。",
       };
     }
-    return { ok: true, model: typeof body?.model === "string" ? body.model : JEV_MODEL };
+    return { ok: true, model: typeof body?.model === "string" ? body.model : model };
   } catch (error) {
     // AbortSignal.timeout rejects with TimeoutError (AbortError when something
     // else aborts). Folding both into the generic 「网络错误」 text hides the one

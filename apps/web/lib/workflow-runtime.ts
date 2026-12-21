@@ -1810,14 +1810,22 @@ export const JEV_HEALTH_SETTING_KEY = "jev_health";
  *  shows it as a pill next to 生效中. Blank/absent → no pill; never invented. */
 export const JEV_MODEL_SETTING_KEY = "jev_model";
 
+/** The model id the Jev prefilter asks for (default jev-latest). Volcengine Ark
+ *  System One wants its bare model id, e.g. `doubao-seed-2-1-lite-260915`. */
+export const JEV_MODEL_ID_SETTING_KEY = "jev_model_id";
+
 /** Which (key, base URL) the "ok" above was probed with — see jevConfigFingerprint.
  *  Written together with health by 保存并测试, blanked by 清除. */
 export const JEV_PROBED_FOR_SETTING_KEY = "jev_probed_for";
 
 /** A short one-way fingerprint of the probed config. The raw key never goes into it
  *  in a recoverable form; 64 bits is plenty to notice a rotation. */
-export function jevConfigFingerprint(apiKey: string, baseUrl: string): string {
-  return createHash("sha256").update(`${apiKey.trim()}\n${baseUrl.trim()}`).digest("hex").slice(0, 16);
+export function jevConfigFingerprint(apiKey: string, baseUrl: string, modelId?: string): string {
+  const base = `${apiKey.trim()}\n${baseUrl.trim()}`;
+  // A model swap changes who answers the questions — it invalidates the verdict too.
+  // Blank model keeps the historical 2-field fingerprint (existing verdicts survive).
+  const material = modelId?.trim() ? `${base}\n${modelId.trim()}` : base;
+  return createHash("sha256").update(material).digest("hex").slice(0, 16);
 }
 
 /** Where Jev settings are read from: a plain repository, or the account → global
@@ -1831,6 +1839,8 @@ export interface JevSettingsSource {
 export interface JevConfig {
   apiKey: string | undefined;
   baseUrl: string;
+  /** Model id override (blank = JEV_MODEL). */
+  modelId: string | undefined;
   enabled: boolean;
   health: string | undefined;
 }
@@ -1852,6 +1862,7 @@ export async function getJevConfig(
   };
   const apiKey = await read(JEV_API_KEY_SETTING_KEY, "JEV_API_KEY");
   const baseUrl = (await read(JEV_BASE_URL_SETTING_KEY, "JEV_BASE_URL")) ?? DEFAULT_JEV_BASE_URL;
+  const modelId = await read(JEV_MODEL_ID_SETTING_KEY, "JEV_MODEL_ID");
   const health = (await repository.getSetting(JEV_HEALTH_SETTING_KEY))?.trim() || undefined;
   // A verdict only covers the config it was probed with. When the effective key or URL
   // has moved since (an env JEV_API_KEY rotated, an operator changed the global URL),
@@ -1860,7 +1871,7 @@ export async function getJevConfig(
   // fingerprint existed carry none and keep their verdict: an upgrade must not switch
   // the prefilter off silently.
   const probedFor = (await repository.getSetting(JEV_PROBED_FOR_SETTING_KEY))?.trim();
-  const stale = Boolean(probedFor) && probedFor !== jevConfigFingerprint(apiKey ?? "", baseUrl);
+  const stale = Boolean(probedFor) && probedFor !== jevConfigFingerprint(apiKey ?? "", baseUrl, modelId);
   // A URL the account chose carries the account's OWN key or nothing. With the key
   // inherited from the instance (global row or env), an account-level URL would send
   // the shared key to a host of the account's choosing on every search (multi-user);
@@ -1872,6 +1883,7 @@ export async function getJevConfig(
   return {
     apiKey,
     baseUrl,
+    modelId,
     enabled: ((await repository.getSetting(JEV_PREFILTER_ENABLED_SETTING_KEY))?.trim() ?? "") === "1",
     health: stale || borrowedKeyAtOwnUrl ? undefined : health,
   };
@@ -1916,7 +1928,11 @@ export async function resolveJevJudge(
 ): Promise<JevJudge | undefined> {
   const cfg = await getJevConfig(repository, env);
   if (!isJevPrefilterActive(cfg) || !cfg.apiKey) return undefined;
-  return createJevJudge({ apiKey: cfg.apiKey, baseUrl: cfg.baseUrl });
+  return createJevJudge({
+    apiKey: cfg.apiKey,
+    baseUrl: cfg.baseUrl,
+    ...(cfg.modelId ? { model: cfg.modelId } : {}),
+  });
 }
 
 export const DAILY_SWEEP_TIME_SETTING_KEY = "daily_sweep_time";
