@@ -646,6 +646,8 @@ export async function runScheduledType3Monitoring(input: {
   mayStartRun?: MayStartRun;
   /** Restrict this sweep to a subset of titles (e.g. 5-minute Special Watch / 特别关注). */
   onlyTitleIds?: ReadonlySet<string>;
+  /** Seasons temporarily skipped by a failure/no-coverage cooldown (e.g. Special Watch 30-min backoff). */
+  skipSeasonIds?: ReadonlySet<string>;
   /** Titles patrolled first ahead of regular ongoing/gap shows (e.g. 特别关注). */
   priorityTitleIds?: ReadonlySet<string>;
   /** For high-frequency Special Watch ticks: if TMDB metadata did not change, no aired
@@ -656,10 +658,12 @@ export async function runScheduledType3Monitoring(input: {
   const now = input.now ?? (() => new Date().toISOString());
   // Cross-account: patrol EVERY user's tracked shows, each under its owner's creds.
   const allTrackedStates = await input.repository.listAllTrackedSeasonStates();
-  const trackedStates = input.onlyTitleIds
-    ? allTrackedStates.filter((s) => input.onlyTitleIds!.has(s.title.id))
-    : allTrackedStates;
-  if (input.onlyTitleIds && trackedStates.length === 0) {
+  const trackedStates = allTrackedStates.filter((s) => {
+    if (input.onlyTitleIds && !input.onlyTitleIds.has(s.title.id)) return false;
+    if (input.skipSeasonIds && input.skipSeasonIds.has(s.season.id)) return false;
+    return true;
+  });
+  if ((input.onlyTitleIds || input.skipSeasonIds) && trackedStates.length === 0) {
     return [];
   }
 

@@ -1973,6 +1973,8 @@ export const DEFAULT_SPECIAL_WATCH_INTERVAL_MINUTES = 5;
 export const MIN_SPECIAL_WATCH_INTERVAL_MINUTES = 1;
 export const MAX_SPECIAL_WATCH_INTERVAL_MINUTES = 60;
 export const LAST_SPECIAL_WATCH_AT_SETTING_KEY = "last_special_watch_at";
+export const SPECIAL_WATCH_COOLDOWNS_SETTING_KEY = "special_watch_cooldowns";
+export const SPECIAL_WATCH_FAILURE_COOLDOWN_MINUTES = 30;
 
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -2770,6 +2772,37 @@ export async function runSpecialWatchType3(options?: { force?: boolean }): Promi
   return whileInFlight(() => runSpecialWatchType3Now(options));
 }
 
+async function readActiveSpecialWatchCooldowns(
+  repository: { getSetting(key: string): Promise<string | null> },
+  nowMs: number,
+): Promise<{ active: Record<string, string>; pruned: boolean }> {
+  const raw = (await repository.getSetting(SPECIAL_WATCH_COOLDOWNS_SETTING_KEY))?.trim();
+  if (!raw) return { active: {}, pruned: false };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { active: {}, pruned: true };
+    }
+    const active: Record<string, string> = {};
+    let pruned = false;
+    for (const [seasonId, until] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof until !== "string") {
+        pruned = true;
+        continue;
+      }
+      const untilMs = Date.parse(until);
+      if (Number.isFinite(untilMs) && untilMs > nowMs) {
+        active[seasonId] = until;
+      } else {
+        pruned = true;
+      }
+    }
+    return { active, pruned };
+  } catch {
+    return { active: {}, pruned: true };
+  }
+}
+
 async function runSpecialWatchType3Now(options?: { force?: boolean }): Promise<SpecialWatchSweepResult> {
   const repository = getWorkflowRepository();
   const specialWatchIds = await getAllSpecialWatchTitleIds(repository);
@@ -2785,6 +2818,13 @@ async function runSpecialWatchType3Now(options?: { force?: boolean }): Promise<S
       return { skipped: "before_scheduled_time", outcomes: [] };
     }
   }
+  const { active: activeCooldowns, pruned: cooldownsPruned } = await readActiveSpecialWatchCooldowns(
+    repository,
+    nowMs,
+  );
+  const skipSeasonIds = !options?.force && Object.keys(activeCooldowns).length > 0
+    ? new Set(Object.keys(activeCooldowns))
+    : undefined;
   const startedAt = new Date(nowMs).toISOString();
   await repository.setSetting(LAST_SPECIAL_WATCH_AT_SETTING_KEY, startedAt);
   try {
@@ -2812,10 +2852,39 @@ async function runSpecialWatchType3Now(options?: { force?: boolean }): Promise<S
       onAuthErrorFreeze: (id, reason) => freezeConnectedStorage(id, reason),
       mayStartRun,
       onlyTitleIds: specialWatchIds,
+      ...(skipSeasonIds ? { skipSeasonIds } : {}),
       priorityTitleIds: specialWatchIds,
       skipNoopReservation: !options?.force,
       ...(sync ? { syncSeasonMetadata: sync } : {}),
     });
+
+    // Update per-season 30-min backoff cooldowns on no_coverage/partial/failed; clear on succeeded.
+    const nextCooldowns: Record<string, string> = { ...activeCooldowns };
+    let cooldownsChanged = cooldownsPruned;
+    const finishedMs = Date.now();
+    for (const outcome of result) {
+      if (
+        outcome.status === "failed" ||
+        (outcome.status === "ran" &&
+          (outcome.workflowStatus === "no_coverage" ||
+            outcome.workflowStatus === "partial" ||
+            outcome.workflowStatus === "failed"))
+      ) {
+        nextCooldowns[outcome.trackedSeasonId] = new Date(
+          finishedMs + SPECIAL_WATCH_FAILURE_COOLDOWN_MINUTES * 60_000,
+        ).toISOString();
+        cooldownsChanged = true;
+      } else if (outcome.status === "ran" && outcome.workflowStatus === "succeeded") {
+        if (outcome.trackedSeasonId in nextCooldowns) {
+          delete nextCooldowns[outcome.trackedSeasonId];
+          cooldownsChanged = true;
+        }
+      }
+    }
+    if (cooldownsChanged) {
+      await repository.setSetting(SPECIAL_WATCH_COOLDOWNS_SETTING_KEY, JSON.stringify(nextCooldowns));
+    }
+
     if (result.length > 0) {
       await pushNotificationsSince(repository, startedAt, { sweep: true });
     }

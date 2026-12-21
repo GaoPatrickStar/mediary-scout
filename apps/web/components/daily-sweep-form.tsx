@@ -330,7 +330,7 @@ export function DailySweepForm({
           </div>
         ) : (
           <p className="panel-note" style={{ marginTop: 8 }}>
-            暂无特别关注作品。在任意已追踪剧集的详情页点击「特别关注」即可每 {specialInterval} 分钟优先巡检（无新集时不产生空记录、不消耗 LLM 额度）。
+            暂无特别关注作品。在任意已追踪剧集的详情页点击「特别关注」即可每 {specialInterval} 分钟优先巡检（无新集时不产生空记录；搜源无果或失败时该季自动冷却 30 分钟，防止触发风控与浪费额度）。
           </p>
         )}
         {specialNote ? (

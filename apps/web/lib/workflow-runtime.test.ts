@@ -791,6 +791,33 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
     expect(second.skipped).toBeUndefined();
     expect(monitor).toHaveBeenCalledTimes(2);
   });
+
+  it("特别关注 30 分钟防风控冷却：no_coverage 后 30 分钟内传入 skipSeasonIds，满 30 分钟自动解除", async () => {
+    const repository = await boot({ special_watch_interval_minutes: "5" }, "2026-07-09T10:00");
+    await rt.setSpecialWatchTitleIds(repository, "acct_default", ["tmdb_tv_223911"]);
+
+    monitor.mockResolvedValueOnce([
+      { trackedSeasonId: "tmdb_tv_223911_s1", status: "ran", workflowRunId: "run_1", workflowStatus: "no_coverage" },
+    ] as never);
+    await rt.runSpecialWatchType3();
+
+    // 5 分钟后再次触发：仍在 30 分钟冷却内，应传 skipSeasonIds 包含 tmdb_tv_223911_s1
+    vi.setSystemTime(new Date("2026-07-09T10:05:00+08:00"));
+    monitor.mockResolvedValueOnce([] as never);
+    await rt.runSpecialWatchType3();
+    const secondArgs = (monitor.mock.calls as unknown[][])[1]?.[0] as { skipSeasonIds?: Set<string> };
+    expect([...(secondArgs.skipSeasonIds ?? [])]).toEqual(["tmdb_tv_223911_s1"]);
+
+    // 31 分钟后冷却过期：不再跳过该季，且一旦 succeeded 立即清空冷却记录
+    vi.setSystemTime(new Date("2026-07-09T10:31:00+08:00"));
+    monitor.mockResolvedValueOnce([
+      { trackedSeasonId: "tmdb_tv_223911_s1", status: "ran", workflowRunId: "run_2", workflowStatus: "succeeded" },
+    ] as never);
+    await rt.runSpecialWatchType3();
+    const thirdArgs = (monitor.mock.calls as unknown[][])[2]?.[0] as { skipSeasonIds?: Set<string> };
+    expect(thirdArgs.skipSeasonIds).toBeUndefined();
+    expect(await repository.getSetting(rt.SPECIAL_WATCH_COOLDOWNS_SETTING_KEY)).toBe("{}");
+  });
 });
 
 describe("customDirNamesFromEnv (brand-agnostic 自定义媒体库目录名)", () => {
