@@ -738,6 +738,59 @@ describe("runScheduledType3（per-slot 认领 + 合并补跑）", () => {
     await rt.runScheduledType3();
     expect(await repository.getSetting(rt.LAST_SWEEP_COMPLETED_AT_SETTING_KEY)).toBeTruthy();
   });
+
+  it("间隔模式（60 分钟）：未满 1 小时跳过并回报下次北京 HH:MM，满 1 小时触发巡检", async () => {
+    const repository = await boot(
+      {
+        patrol_interval_minutes: "60",
+        last_sweep_completed_at: "2026-07-09T02:00:00.000Z", // 北京 10:00
+      },
+      "2026-07-09T10:30", // 北京 10:30（仅过 30 分钟）
+    );
+    const early = await rt.runScheduledType3();
+    expect(early.skipped).toBe("before_scheduled_time");
+    expect(early.scheduledFor).toBe("11:00");
+    expect(monitor).not.toHaveBeenCalled();
+
+    // 推进到北京 11:00（满 60 分钟）
+    vi.setSystemTime(new Date("2026-07-09T11:00:00+08:00"));
+    const due = await rt.runScheduledType3();
+    expect(due.skipped).toBeUndefined();
+    expect(monitor).toHaveBeenCalledTimes(1);
+    expect(await repository.getSetting(rt.LAST_SWEEP_COMPLETED_AT_SETTING_KEY)).toBe("2026-07-09T03:00:00.000Z");
+  });
+
+  it("特别关注（5 分钟）：无关注时跳过；有关注时按 5 分钟节流并传 onlyTitleIds + skipNoopReservation", async () => {
+    const repository = await boot({ special_watch_interval_minutes: "5" }, "2026-07-09T10:00");
+    const empty = await rt.runSpecialWatchType3();
+    expect(empty.skipped).toBe("no_special_watch");
+    expect(monitor).not.toHaveBeenCalled();
+
+    await rt.setSpecialWatchTitleIds(repository, "acct_default", ["tmdb_tv_223911"]);
+    const first = await rt.runSpecialWatchType3();
+    expect(first.skipped).toBeUndefined();
+    expect(monitor).toHaveBeenCalledTimes(1);
+    const firstCallArgs = (monitor.mock.calls as unknown[][])[0]?.[0] as {
+      onlyTitleIds?: Set<string>;
+      priorityTitleIds?: Set<string>;
+      skipNoopReservation?: boolean;
+    };
+    expect([...(firstCallArgs.onlyTitleIds ?? [])]).toEqual(["tmdb_tv_223911"]);
+    expect([...(firstCallArgs.priorityTitleIds ?? [])]).toEqual(["tmdb_tv_223911"]);
+    expect(firstCallArgs.skipNoopReservation).toBe(true);
+
+    // 3 分钟后未到点 → 跳过
+    vi.setSystemTime(new Date("2026-07-09T10:03:00+08:00"));
+    const tooSoon = await rt.runSpecialWatchType3();
+    expect(tooSoon.skipped).toBe("before_scheduled_time");
+    expect(monitor).toHaveBeenCalledTimes(1);
+
+    // 5 分钟后到点 → 再次巡检
+    vi.setSystemTime(new Date("2026-07-09T10:05:00+08:00"));
+    const second = await rt.runSpecialWatchType3();
+    expect(second.skipped).toBeUndefined();
+    expect(monitor).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("customDirNamesFromEnv (brand-agnostic 自定义媒体库目录名)", () => {

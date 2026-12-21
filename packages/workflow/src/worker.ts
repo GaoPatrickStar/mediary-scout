@@ -43,6 +43,7 @@ import {
   runType3MonitoringV2AndPersist,
 } from "./runner-v2.js";
 import { syncSeasonAgainstMetadata } from "./season-sync.js";
+import { syncSeasonNeed } from "./acquisition-v2/sync-need.js";
 import { isBrandStorageAuthError } from "./storage-auth-error.js";
 import { userMessageDrive, type UserMessageScope } from "./user-requests.js";
 // Circular with replace-request.ts (it uses this module's claim helpers); both sides
@@ -166,7 +167,7 @@ export async function resolveWorkerDeps(
 export type SeasonMetadataSync = (input: {
   tmdbId: number;
   seasonNumber: number;
-}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number } | null>;
+}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number; allowTotalShrink?: boolean } | null>;
 
 /**
  * §7: per-account worker context. After a run is claimed, the worker resolves the
@@ -643,19 +644,36 @@ export async function runScheduledType3Monitoring(input: {
   /** Checked before each show's run is reserved; a false stops the rest of the sweep
    *  from starting (those shows are reported skipped_active). */
   mayStartRun?: MayStartRun;
+  /** Restrict this sweep to a subset of titles (e.g. 5-minute Special Watch / 特别关注). */
+  onlyTitleIds?: ReadonlySet<string>;
+  /** Titles patrolled first ahead of regular ongoing/gap shows (e.g. 特别关注). */
+  priorityTitleIds?: ReadonlySet<string>;
+  /** For high-frequency Special Watch ticks: if TMDB metadata did not change, no aired
+   *  episodes are missing, and the season is not ready to graduate, return null before
+   *  reserving an empty workflow_runs row (prevents hundreds of daily no-op rows). */
+  skipNoopReservation?: boolean;
 }): Promise<ScheduledType3Outcome[]> {
   const now = input.now ?? (() => new Date().toISOString());
   // Cross-account: patrol EVERY user's tracked shows, each under its owner's creds.
-  const trackedStates = await input.repository.listAllTrackedSeasonStates();
+  const allTrackedStates = await input.repository.listAllTrackedSeasonStates();
+  const trackedStates = input.onlyTitleIds
+    ? allTrackedStates.filter((s) => input.onlyTitleIds!.has(s.title.id))
+    : allTrackedStates;
+  if (input.onlyTitleIds && trackedStates.length === 0) {
+    return [];
+  }
 
   // Works with a user message or an unfinished replacement run as ONE replace_request
   // (it covers every season and includes the gaps), so this sweep skips their seasons.
   // Queued, not run here: the queue worker claims it right after the sweep.
   const workKey = (w: UserMessageScope) => JSON.stringify([w.accountId, w.drive, w.titleKey]);
-  const requestWorks = [
+  const allRequestWorks = [
     ...(await input.repository.listWorksWithPendingMessages({ urgentOnly: false })),
     ...(await input.repository.listWorksWithPendingReplacements()),
   ];
+  const requestWorks = input.onlyTitleIds
+    ? allRequestWorks.filter((w) => input.onlyTitleIds!.has(w.titleKey))
+    : allRequestWorks;
   const requestKeys = new Set(requestWorks.map(workKey));
 
   // The drive a show runs on: its bound drive, else its account's default drive (null:
@@ -725,7 +743,16 @@ export async function runScheduledType3Monitoring(input: {
       patrolStatesBySeasonKey.set(seasonKey, s);
     }
   }
-  const patrolStates = [...patrolStatesBySeasonKey.values()];
+  // Sort patrol queue by priority:
+  //   0: 特别关注 (priorityTitleIds)
+  //   1: Ongoing airing seasons (latestAiredEpisode > 0 && latestAiredEpisode < totalEpisodes)
+  //   2: Fully-aired active seasons with historical gaps (or movies)
+  //   3: Unaired / reserved seasons (latestAiredEpisode === 0)
+  // Ties preserve original repository order so existing order assertions remain deterministic.
+  const patrolStates = [...patrolStatesBySeasonKey.values()]
+    .map((state, index) => ({ state, index, tier: patrolPriorityTier(state, input.priorityTitleIds) }))
+    .sort((a, b) => a.tier - b.tier || a.index - b.index)
+    .map((entry) => entry.state);
   for (const [drive, count] of skippedOnFrozen) {
     console.log(`[patrol] drive ${drive} is frozen (login expired): skipped ${count} item(s) until it is re-bound`);
   }
@@ -759,6 +786,21 @@ export async function runScheduledType3Monitoring(input: {
 }
 
 type ScheduledType3Input = Parameters<typeof runScheduledType3Monitoring>[0];
+
+/** Patrol scheduling priority tier (lower runs first). */
+function patrolPriorityTier(
+  state: {
+    title: { id: string; type: string };
+    season: { status: string; totalEpisodes: number; latestAiredEpisode: number };
+  },
+  priorityTitleIds?: ReadonlySet<string>,
+): number {
+  if (priorityTitleIds?.has(state.title.id)) return 0;
+  if (state.title.type === "movie") return 2;
+  if (state.season.latestAiredEpisode <= 0) return 3;
+  if (state.season.latestAiredEpisode < state.season.totalEpisodes) return 1;
+  return 2;
+}
 
 /** Which of a season's per-drive rows the patrol runs on: first one it acts on, then
  *  the one holding the most episodes. Higher wins. */
@@ -801,6 +843,7 @@ async function patrolTrackedState(args: {
     // after tracking began surface as real gaps this sweep can acquire.
     let season = state.season;
     let episodes = state.episodes;
+    let metadataChanged = false;
     if (input.syncSeasonMetadata) {
       try {
         const meta = await input.syncSeasonMetadata({
@@ -813,9 +856,11 @@ async function patrolTrackedState(args: {
             episodes,
             latestAiredEpisode: meta.latestAiredEpisode,
             totalEpisodes: meta.totalEpisodes,
+            ...(meta.allowTotalShrink ? { allowTotalShrink: true } : {}),
           });
           season = synced.season;
           episodes = synced.episodes;
+          metadataChanged = synced.changed;
         }
       } catch (error) {
         console.warn(
@@ -833,6 +878,22 @@ async function patrolTrackedState(args: {
         state.accountId,
       );
       crossDriveObtained = crossDrive.filter((c) => c.obtained).map((c) => c.episodeCode);
+    }
+
+    if (input.skipNoopReservation && !metadataChanged) {
+      const localObtained = episodes.filter((e) => e.obtained).map((e) => e.episodeCode);
+      const obtainedAnywhere = [...new Set([...localObtained, ...crossDriveObtained])];
+      const need = syncSeasonNeed({
+        seasons: [{ seasonNumber: season.seasonNumber, latestAiredEpisode: season.latestAiredEpisode }],
+        obtained: obtainedAnywhere,
+      });
+      const readyToGraduate =
+        season.totalEpisodes > 0 &&
+        season.latestAiredEpisode >= season.totalEpisodes &&
+        obtainedAnywhere.length >= season.totalEpisodes;
+      if (need.missing.length === 0 && !readyToGraduate) {
+        return null;
+      }
     }
 
     const workflowRunId = input.createWorkflowRunId?.() ?? crypto.randomUUID();

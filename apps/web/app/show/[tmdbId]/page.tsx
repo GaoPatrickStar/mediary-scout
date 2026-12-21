@@ -26,6 +26,7 @@ import {
   RequestSeasonButton,
 } from "../../../components/title-action-buttons";
 import { UntrackButton } from "../../../components/untrack-button";
+import { SpecialWatchButton } from "../../../components/special-watch-button";
 import { AgentMemoryNotes } from "../../../components/agent-memory-panel";
 import { LocalSubtitlesPanel } from "../../../components/local-subtitles-panel";
 import { UserMessageThread } from "../../../components/user-message-thread";
@@ -46,6 +47,8 @@ import {
   getActiveWorkspaceScope,
   getCurrentAccountId,
   getDailySweepTimes,
+  getSpecialWatchIntervalMinutes,
+  getSpecialWatchTitleIds,
   getWorkflowRepository,
   isRemoteRequest,
   resolveGlobalWorkspace,
@@ -146,11 +149,21 @@ async function ShowContent({
 
   type VirtualEmbyAuth = { accountId: string; masterToken: string };
   let virtualEmbyAuth: VirtualEmbyAuth | null = null;
+  let isSpecialWatched = false;
+  let specialWatchIntervalMinutes = 5;
   if (!isDemoMode() && view) {
     const repo = getWorkflowRepository();
-    if (await isVirtualEmbyEnabled(repo)) {
-      const accountId = await getCurrentAccountId();
-      if (accountId && accountId !== "acct_unauthenticated") {
+    const accountId = await getCurrentAccountId();
+    if (accountId && accountId !== "acct_unauthenticated") {
+      const [embyEnabled, specialIds, swInterval] = await Promise.all([
+        isVirtualEmbyEnabled(repo),
+        getSpecialWatchTitleIds(repo, accountId),
+        getSpecialWatchIntervalMinutes(repo),
+      ]);
+      specialWatchIntervalMinutes = swInterval;
+      const titleId = view.kind === "movie" ? `tmdb_movie_${view.tmdbId}` : `tmdb_tv_${view.tmdbId}`;
+      isSpecialWatched = specialIds.includes(titleId);
+      if (embyEnabled) {
         const masterToken = await ensureVirtualEmbyToken(repo, accountId);
         virtualEmbyAuth = { accountId, masterToken };
       }
@@ -185,6 +198,8 @@ async function ShowContent({
             backLabel={backLabel}
             backHref={backHref}
             virtualEmbyAuth={virtualEmbyAuth}
+            isSpecialWatched={isSpecialWatched}
+            specialWatchIntervalMinutes={specialWatchIntervalMinutes}
           />
         )
       ) : (
@@ -207,6 +222,8 @@ function TvHub({
   backLabel,
   backHref,
   virtualEmbyAuth,
+  isSpecialWatched,
+  specialWatchIntervalMinutes,
 }: {
   view: TitleHubView;
   storageId: string | undefined;
@@ -214,6 +231,8 @@ function TvHub({
   backLabel: string;
   backHref: string;
   virtualEmbyAuth: { accountId: string; masterToken: string } | null;
+  isSpecialWatched: boolean;
+  specialWatchIntervalMinutes: number;
 }) {
   const badge = aggregateBadge[view.aggregate];
   // The message card's episode picker: every episode of a tracked season in the library.
@@ -290,6 +309,13 @@ function TvHub({
                   type: "tv",
                   posterPath: view.posterPath,
                 }}
+              />
+            ) : null}
+            {view.aggregate !== "untracked" ? (
+              <SpecialWatchButton
+                titleId={`tmdb_tv_${view.tmdbId}`}
+                initialActive={isSpecialWatched}
+                intervalMinutes={specialWatchIntervalMinutes}
               />
             ) : null}
             {view.aggregate !== "untracked" ? (

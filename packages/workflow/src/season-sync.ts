@@ -26,6 +26,9 @@ export function syncSeasonAgainstMetadata(input: {
   episodes: EpisodeState[];
   latestAiredEpisode: number;
   totalEpisodes: number;
+  /** When true, TMDB itself trimmed trailing undated placeholders on a concluded season,
+   *  so `totalEpisodes` may shrink down to the concluded count (never below highest obtained). */
+  allowTotalShrink?: boolean;
 }): { season: TrackedSeason; episodes: EpisodeState[]; changed: boolean } {
   // 手写季布局（season-layout.ts）：TMDB 用占位集把综艺季撑到 47/51 集的季（现在就出发
   // S3/S4），正片只有 20 集。布局表里的季**强制**收回到正片集数（不是 max），否则
@@ -37,15 +40,17 @@ export function syncSeasonAgainstMetadata(input: {
     totalEpisodes: input.totalEpisodes,
     latestAiredEpisode: input.latestAiredEpisode,
   });
-  const newTotal = layout.hasOverride
-    ? layout.totalEpisodes
-    : Math.max(input.season.totalEpisodes, input.totalEpisodes);
   const highestObtained = Math.max(
     0,
     ...input.episodes
       .filter((episode) => episode.obtained)
       .map((episode) => episodeNumberFromCode(episode.episodeCode)),
   );
+  const newTotal = layout.hasOverride
+    ? layout.totalEpisodes
+    : input.allowTotalShrink
+      ? Math.max(layout.totalEpisodes, highestObtained)
+      : Math.max(input.season.totalEpisodes, input.totalEpisodes);
   const newLatest = Math.min(
     newTotal,
     Math.max(layout.latestAiredEpisode, Math.min(input.season.latestAiredEpisode, highestObtained)),

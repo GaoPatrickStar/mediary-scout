@@ -1959,7 +1959,100 @@ export async function getDailySweepTime(
 export const DAILY_SWEEP_TIMES_SETTING_KEY = "daily_sweep_times";
 export const MAX_DAILY_SWEEP_TIMES = 6;
 
+/** Interval-based patrol (minutes). 0 = use legacy daily_sweep_times fixed slots;
+ *  5..1440 = run patrol every N minutes (e.g. 60 = hourly). */
+export const PATROL_INTERVAL_MINUTES_SETTING_KEY = "patrol_interval_minutes";
+export const DEFAULT_PATROL_INTERVAL_MINUTES = 0;
+export const MIN_PATROL_INTERVAL_MINUTES = 5;
+export const MAX_PATROL_INTERVAL_MINUTES = 1440;
+
+/** 特别关注（Special Watch）——高优先级作品清单（per-account JSON array of titleId）与高频巡检间隔（默认 5 分钟）。 */
+export const SPECIAL_WATCH_TITLES_SETTING_KEY = "special_watch_titles";
+export const SPECIAL_WATCH_INTERVAL_MINUTES_SETTING_KEY = "special_watch_interval_minutes";
+export const DEFAULT_SPECIAL_WATCH_INTERVAL_MINUTES = 5;
+export const MIN_SPECIAL_WATCH_INTERVAL_MINUTES = 1;
+export const MAX_SPECIAL_WATCH_INTERVAL_MINUTES = 60;
+export const LAST_SPECIAL_WATCH_AT_SETTING_KEY = "last_special_watch_at";
+
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+export async function getPatrolIntervalMinutes(
+  repository: { getSetting(key: string): Promise<string | null> },
+): Promise<number> {
+  const raw = (await repository.getSetting(PATROL_INTERVAL_MINUTES_SETTING_KEY))?.trim();
+  if (!raw) return DEFAULT_PATROL_INTERVAL_MINUTES;
+  const value = Number(raw);
+  if (value === 0) return 0;
+  return Number.isInteger(value) && value >= MIN_PATROL_INTERVAL_MINUTES && value <= MAX_PATROL_INTERVAL_MINUTES
+    ? value
+    : DEFAULT_PATROL_INTERVAL_MINUTES;
+}
+
+export async function getSpecialWatchIntervalMinutes(
+  repository: { getSetting(key: string): Promise<string | null> },
+): Promise<number> {
+  const raw = (await repository.getSetting(SPECIAL_WATCH_INTERVAL_MINUTES_SETTING_KEY))?.trim();
+  if (!raw) return DEFAULT_SPECIAL_WATCH_INTERVAL_MINUTES;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= MIN_SPECIAL_WATCH_INTERVAL_MINUTES && value <= MAX_SPECIAL_WATCH_INTERVAL_MINUTES
+    ? value
+    : DEFAULT_SPECIAL_WATCH_INTERVAL_MINUTES;
+}
+
+function parseTitleIdList(raw: string | null | undefined): string[] {
+  if (!raw?.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.filter((x): x is string => typeof x === "string" && /^tmdb_(?:tv|movie|anime)_\d+$/.test(x.trim())).map((x) => x.trim()))];
+  } catch {
+    return [];
+  }
+}
+
+export async function getSpecialWatchTitleIds(
+  repository: Pick<WorkflowRepository, "getAccountSetting">,
+  accountId: string,
+): Promise<string[]> {
+  return parseTitleIdList(await repository.getAccountSetting(accountId, SPECIAL_WATCH_TITLES_SETTING_KEY));
+}
+
+export async function setSpecialWatchTitleIds(
+  repository: Pick<WorkflowRepository, "setAccountSetting">,
+  accountId: string,
+  titleIds: readonly string[],
+): Promise<string[]> {
+  const clean = [...new Set(titleIds.filter((x) => /^tmdb_(?:tv|movie|anime)_\d+$/.test(x.trim())).map((x) => x.trim()))];
+  await repository.setAccountSetting(accountId, SPECIAL_WATCH_TITLES_SETTING_KEY, JSON.stringify(clean));
+  return clean;
+}
+
+export async function getAllSpecialWatchTitleIds(
+  repository: Pick<WorkflowRepository, "getAccountSetting" | "listAccounts">,
+): Promise<Set<string>> {
+  const result = new Set<string>();
+  let accountIds: string[] = [];
+  try {
+    accountIds = (await repository.listAccounts()).map((a) => a.id);
+  } catch {
+    accountIds = [DEFAULT_ACCOUNT_ID];
+  }
+  if (accountIds.length === 0) accountIds = [DEFAULT_ACCOUNT_ID];
+  for (const id of accountIds) {
+    for (const titleId of await getSpecialWatchTitleIds(repository, id)) {
+      result.add(titleId);
+    }
+  }
+  return result;
+}
+
+export function formatBeijingHHMM(date: Date): string {
+  const ms = date.getTime() + 8 * 60 * 60 * 1000;
+  const shifted = new Date(ms);
+  const hh = String(shifted.getUTCHours()).padStart(2, "0");
+  const mm = String(shifted.getUTCMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
 
 export const PATROL_CONCURRENCY_SETTING_KEY = "patrol_max_concurrent_runs";
 export const DEFAULT_PATROL_CONCURRENCY = 1;
@@ -2521,31 +2614,46 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
   let claimedNow: string[] = [];
   let priorClaims: string[] = [];
   let claimDate = "";
+  const intervalMinutes = await getPatrolIntervalMinutes(repository);
   if (!options?.force) {
-    const times = await getDailySweepTimes(repository);
-    const { date, hhmm } = beijingDateTime();
-    priorClaims = await readSweepClaims(repository, date);
-    const due = times.filter((slot) => hhmm >= slot && !priorClaims.includes(slot));
-    if (due.length === 0) {
-      // 还有未到点的 slot → 今天还会再跑，如实报 before_scheduled_time + 下一个
-      // 时间点；只有过了最后一个 slot 且全部认领过才是 already_swept_today。
-      const next = times.find((slot) => slot > hhmm);
-      if (next) {
-        return { skipped: "before_scheduled_time", scheduledFor: next, outcomes: [] };
+    if (intervalMinutes > 0) {
+      const lastCompletedAt = await repository.getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY);
+      const lastMs = lastCompletedAt ? Date.parse(lastCompletedAt) : Number.NaN;
+      const nowMs = Date.now();
+      const intervalMs = intervalMinutes * 60_000;
+      if (Number.isFinite(lastMs) && nowMs - lastMs < intervalMs) {
+        return {
+          skipped: "before_scheduled_time",
+          scheduledFor: formatBeijingHHMM(new Date(lastMs + intervalMs)),
+          outcomes: [],
+        };
       }
-      return { skipped: "already_swept_today", outcomes: [] };
+    } else {
+      const times = await getDailySweepTimes(repository);
+      const { date, hhmm } = beijingDateTime();
+      priorClaims = await readSweepClaims(repository, date);
+      const due = times.filter((slot) => hhmm >= slot && !priorClaims.includes(slot));
+      if (due.length === 0) {
+        // 还有未到点的 slot → 今天还会再跑，如实报 before_scheduled_time + 下一个
+        // 时间点；只有过了最后一个 slot 且全部认领过才是 already_swept_today。
+        const next = times.find((slot) => slot > hhmm);
+        if (next) {
+          return { skipped: "before_scheduled_time", scheduledFor: next, outcomes: [] };
+        }
+        return { skipped: "already_swept_today", outcomes: [] };
+      }
+      // 先认领后跑（含本次到期的全部 slot）。认领是普通 setSetting（非原子 CAS），
+      // 极端并发双触发理论上可能都读到旧认领而各跑一次——进程内 worker 是单例串行
+      // tick，外部 ping 撞车时下游 per-season reserveWorkflowRun 保证幂等（重复
+      // sweep 的 run 全部 skipped_active），故不为此引入跨引擎原子机制。整体失败在
+      // catch 里回滚到 priorClaims，下一个 tick 重试今天而不是等到明天。
+      claimDate = date;
+      claimedNow = due;
+      await repository.setSetting(
+        LAST_SWEEP_CLAIMS_SETTING_KEY,
+        JSON.stringify({ date, slots: [...new Set([...priorClaims, ...due])].sort() }),
+      );
     }
-    // 先认领后跑（含本次到期的全部 slot）。认领是普通 setSetting（非原子 CAS），
-    // 极端并发双触发理论上可能都读到旧认领而各跑一次——进程内 worker 是单例串行
-    // tick，外部 ping 撞车时下游 per-season reserveWorkflowRun 保证幂等（重复
-    // sweep 的 run 全部 skipped_active），故不为此引入跨引擎原子机制。整体失败在
-    // catch 里回滚到 priorClaims，下一个 tick 重试今天而不是等到明天。
-    claimDate = date;
-    claimedNow = due;
-    await repository.setSetting(
-      LAST_SWEEP_CLAIMS_SETTING_KEY,
-      JSON.stringify({ date, slots: [...new Set([...priorClaims, ...due])].sort() }),
-    );
   }
   const startedAt = new Date().toISOString();
   // Opportunistic history GC: drop finished runs (and children) older than 30d so
@@ -2571,6 +2679,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     const accountId = await getCurrentAccountId();
     const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
     const parents = await getWorkerStorageParents(accountId);
+    const specialWatchIds = await getAllSpecialWatchTitleIds(repository);
     result = await runScheduledType3Monitoring({
       repository,
       resourceProvider: await getWorkerResourceProvider(),
@@ -2593,6 +2702,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
         if (!allowed) heldBack = true;
         return allowed;
       },
+      ...(specialWatchIds.size > 0 ? { priorityTitleIds: specialWatchIds } : {}),
       ...(sync ? { syncSeasonMetadata: sync } : {}),
     });
     // Release this call's slots (as on a failure) and do not stamp a completed sweep,
@@ -2646,6 +2756,82 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
   }
 }
 
+export type SpecialWatchSweepResult = {
+  outcomes: Awaited<ReturnType<typeof runScheduledType3Monitoring>>;
+  skipped?: "no_special_watch" | "before_scheduled_time" | "update_in_progress";
+};
+
+/** 特别关注高频巡检（默认每 5 分钟）：只巡检用户标记了「特别关注」的作品，
+ *  且无新集/无变更时跳过空 run 入库，避免刷屏与 DB 膨胀。 */
+export async function runSpecialWatchType3(options?: { force?: boolean }): Promise<SpecialWatchSweepResult> {
+  if (isUpdateHoldActive(Date.now())) {
+    return { skipped: "update_in_progress", outcomes: [] };
+  }
+  return whileInFlight(() => runSpecialWatchType3Now(options));
+}
+
+async function runSpecialWatchType3Now(options?: { force?: boolean }): Promise<SpecialWatchSweepResult> {
+  const repository = getWorkflowRepository();
+  const specialWatchIds = await getAllSpecialWatchTitleIds(repository);
+  if (specialWatchIds.size === 0) {
+    return { skipped: "no_special_watch", outcomes: [] };
+  }
+  const previousAt = await repository.getSetting(LAST_SPECIAL_WATCH_AT_SETTING_KEY);
+  const nowMs = Date.now();
+  if (!options?.force) {
+    const intervalMin = await getSpecialWatchIntervalMinutes(repository);
+    const lastMs = previousAt ? Date.parse(previousAt) : Number.NaN;
+    if (Number.isFinite(lastMs) && nowMs - lastMs < intervalMin * 60_000) {
+      return { skipped: "before_scheduled_time", outcomes: [] };
+    }
+  }
+  const startedAt = new Date(nowMs).toISOString();
+  await repository.setSetting(LAST_SPECIAL_WATCH_AT_SETTING_KEY, startedAt);
+  try {
+    await hydratePan115CookieFromDb();
+    const sync = tmdbSeasonMetadataSync();
+    const accountId = await getCurrentAccountId();
+    const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
+    const parents = await getWorkerStorageParents(accountId);
+    const result = await runScheduledType3Monitoring({
+      repository,
+      resourceProvider: await getWorkerResourceProvider(),
+      storage: await getWorkerStorageExecutor(accountId),
+      model,
+      llmConfig,
+      ...(preferredLanguage === undefined ? {} : { preferredLanguage }),
+      ...(qualityPreference === undefined ? {} : { qualityPreference }),
+      ...(selectionPreference === undefined ? {} : { selectionPreference }),
+      storageParentDirectoryId: parents.tv,
+      animeStorageParentDirectoryId: parents.anime,
+      moviesParentDirectoryId: parents.movies,
+      staleActiveRunTimeoutMs: 30 * 60 * 1000,
+      maxConcurrentRuns: await getPatrolConcurrency(repository),
+      resolveDriveId: defaultDriveIdOf,
+      resolveAccountContext: buildAccountContextResolver(),
+      onAuthErrorFreeze: (id, reason) => freezeConnectedStorage(id, reason),
+      mayStartRun,
+      onlyTitleIds: specialWatchIds,
+      priorityTitleIds: specialWatchIds,
+      skipNoopReservation: !options?.force,
+      ...(sync ? { syncSeasonMetadata: sync } : {}),
+    });
+    if (result.length > 0) {
+      await pushNotificationsSince(repository, startedAt, { sweep: true });
+    }
+    return { outcomes: result };
+  } catch (error) {
+    if (previousAt !== null) {
+      try {
+        await repository.setSetting(LAST_SPECIAL_WATCH_AT_SETTING_KEY, previousAt);
+      } catch {
+        // best-effort restore
+      }
+    }
+    throw error;
+  }
+}
+
 /**
  * The Type 3 sweep's TMDB re-sync (the GUI's `sync_all`): refresh each tracked
  * season's aired/total from TMDB so the sweep discovers episodes that aired
@@ -2672,6 +2858,7 @@ function tmdbSeasonMetadataSync(): SeasonMetadataSync | undefined {
     return {
       latestAiredEpisode: target.season.latestAiredEpisode,
       totalEpisodes: target.season.totalEpisodes,
+      ...(target.totalTrimmed ? { allowTotalShrink: true } : {}),
     };
   };
 }

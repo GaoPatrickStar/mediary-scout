@@ -208,6 +208,8 @@ export interface PreparedTrackingTarget {
   title: MediaTitle;
   season: TrackedSeason;
   keyword: string;
+  /** True when concluded-season trailing undated placeholders were auto-trimmed from totalEpisodes. */
+  totalTrimmed?: boolean;
 }
 
 interface TmdbTvDetails {
@@ -219,7 +221,12 @@ interface TmdbTvDetails {
   overview: string;
   poster_path: string | null;
   backdrop_path: string | null;
+  status?: string;
   last_episode_to_air?: {
+    season_number?: number;
+    episode_number?: number;
+  } | null;
+  next_episode_to_air?: {
     season_number?: number;
     episode_number?: number;
   } | null;
@@ -236,6 +243,7 @@ interface TmdbSeasonDetails {
   episodes?: Array<{
     episode_number?: number;
     air_date?: string | null;
+    name?: string;
   }>;
 }
 
@@ -487,17 +495,19 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
   }
   const titleId = `tmdb_tv_${details.id}`;
   const title = normalizeTitle(details.name);
+  const now = input.now ?? new Date();
+  const totalInfo = totalEpisodesForSeason(details, seasonDetails, input.seasonNumber, now);
   // 手写季布局（season-layout.ts）：TMDB 季集数被占位集撑大时（现在就出发 S3=47 / S4=51，
   // 真实正片只到 E20），建季就收回到正片集数，否则从第一天起就是「缺 26 集 + 永远追更中」。
   const layout = clampSeasonToLayout({
     tmdbId: details.id,
     seasonNumber: input.seasonNumber,
-    totalEpisodes: totalEpisodesForSeason(details, seasonDetails, input.seasonNumber),
+    totalEpisodes: totalInfo.totalEpisodes,
     latestAiredEpisode: latestAiredEpisodeForSeason(
       details,
       seasonDetails,
       input.seasonNumber,
-      input.now ?? new Date(),
+      now,
     ),
   });
   const totalEpisodes = layout.totalEpisodes;
@@ -505,6 +515,7 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
   const latestAiredSource: LatestAiredSource = "metadata";
 
   return {
+    ...(totalInfo.trimmed ? { totalTrimmed: true } : {}),
     title: {
       id: titleId,
       tmdbId: details.id,
@@ -721,8 +732,12 @@ function parseTvDetails(value: unknown): TmdbTvDetails {
     overview: stringValue(value["overview"]),
     poster_path: optionalStringOrNull(value["poster_path"]),
     backdrop_path: optionalStringOrNull(value["backdrop_path"]),
+    ...(typeof value["status"] === "string" ? { status: value["status"] } : {}),
     last_episode_to_air: isRecord(value["last_episode_to_air"])
       ? optionalEpisodePointer(value["last_episode_to_air"])
+      : null,
+    next_episode_to_air: isRecord(value["next_episode_to_air"])
+      ? optionalEpisodePointer(value["next_episode_to_air"])
       : null,
     seasons: Array.isArray(value["seasons"])
       ? value["seasons"].filter(isRecord).map(optionalSeasonSummary)
@@ -984,26 +999,98 @@ function optionalSeasonSummary(value: Record<string, unknown>): {
 function optionalSeasonEpisode(value: Record<string, unknown>): {
   episode_number?: number;
   air_date?: string | null;
+  name?: string;
 } {
   const episode: {
     episode_number?: number;
     air_date?: string | null;
+    name?: string;
   } = {};
   const episodeNumber = optionalNumberValue(value["episode_number"]);
   if (episodeNumber !== undefined) {
     episode.episode_number = episodeNumber;
   }
   episode.air_date = typeof value["air_date"] === "string" ? value["air_date"] : null;
+  if (typeof value["name"] === "string") {
+    episode.name = value["name"];
+  }
   return episode;
 }
+
+const DEFAULT_PLACEHOLDER_NAME_RE = /^(?:第\s*\d+\s*集|Episode\s*\d+)$/i;
+const CONCLUDED_SEASON_STALE_DAYS = 90;
 
 function totalEpisodesForSeason(
   details: TmdbTvDetails,
   seasonDetails: TmdbSeasonDetails,
   seasonNumber: number,
-): number {
+  now: Date,
+): { totalEpisodes: number; trimmed: boolean } {
   const seasonEpisodeCount = details.seasons?.find((season) => season.season_number === seasonNumber)?.episode_count;
-  return seasonEpisodeCount ?? seasonDetails.episodes?.length ?? details.number_of_episodes;
+  const rawTotal = seasonEpisodeCount ?? seasonDetails.episodes?.length ?? details.number_of_episodes;
+  const episodes = seasonDetails.episodes ?? [];
+  if (episodes.length === 0) {
+    return { totalEpisodes: rawTotal, trimmed: false };
+  }
+
+  const utcToday = now.toISOString().slice(0, 10);
+  const datedAired = episodes.filter(
+    (ep) =>
+      typeof ep.air_date === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(ep.air_date) &&
+      ep.air_date <= utcToday &&
+      ep.episode_number !== undefined &&
+      ep.episode_number > 0,
+  );
+  if (datedAired.length === 0) {
+    return { totalEpisodes: rawTotal, trimmed: false };
+  }
+
+  const lastDatedEpNumber = Math.max(...datedAired.map((ep) => ep.episode_number!));
+  const trailing = episodes.filter((ep) => (ep.episode_number ?? 0) > lastDatedEpNumber);
+  if (trailing.length === 0 || lastDatedEpNumber >= rawTotal) {
+    return { totalEpisodes: rawTotal, trimmed: false };
+  }
+
+  // Only trim when EVERY trailing episode has no air_date (no scheduled future airings).
+  const allTrailingUndated = trailing.every((ep) => !ep.air_date);
+  if (!allTrailingUndated) {
+    return { totalEpisodes: rawTotal, trimmed: false };
+  }
+
+  const isEndedShow = details.status === "Ended" || details.status === "Canceled";
+  const laterSeasonAired = (details.last_episode_to_air?.season_number ?? 0) > seasonNumber;
+  const latestAirDateStr = datedAired.reduce((max, ep) => (ep.air_date! > max ? ep.air_date! : max), "");
+  const daysSinceLastAired = latestAirDateStr
+    ? (now.getTime() - Date.parse(`${latestAirDateStr}T00:00:00Z`)) / (24 * 60 * 60 * 1000)
+    : 0;
+  const noNextInThisSeason = details.next_episode_to_air?.season_number !== seasonNumber;
+  const seasonConcluded =
+    isEndedShow ||
+    laterSeasonAired ||
+    (daysSinceLastAired >= CONCLUDED_SEASON_STALE_DAYS && noNextInThisSeason);
+
+  if (!seasonConcluded) {
+    return { totalEpisodes: rawTotal, trimmed: false };
+  }
+
+  // For Ended/Canceled shows, any trailing undated episode is stale padding (e.g. 秦时明月 S6E26).
+  // For Returning Series concluded seasons, require:
+  //   (a) trailing names are default placeholders (`第 N 集` / `Episode N`), AND
+  //   (b) dated aired episodes actually carry real non-placeholder titles (distinguishing variety
+  //       placeholder padding from scripted shows where every episode is generically named `Episode N`).
+  const hasRealDatedTitles = datedAired.some(
+    (ep) => Boolean(ep.name?.trim()) && !DEFAULT_PLACEHOLDER_NAME_RE.test(ep.name!.trim()),
+  );
+  const trailingEligible =
+    isEndedShow ||
+    (hasRealDatedTitles &&
+      trailing.every((ep) => DEFAULT_PLACEHOLDER_NAME_RE.test((ep.name ?? "").trim())));
+  if (!trailingEligible) {
+    return { totalEpisodes: rawTotal, trimmed: false };
+  }
+
+  return { totalEpisodes: lastDatedEpNumber, trimmed: true };
 }
 
 function latestAiredEpisodeForSeason(

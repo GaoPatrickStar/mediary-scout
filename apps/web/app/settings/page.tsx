@@ -60,6 +60,10 @@ import {
   listManagedAccounts,
   getDailySweepTimes,
   getPatrolConcurrency,
+  getPatrolIntervalMinutes,
+  getSpecialWatchIntervalMinutes,
+  getSpecialWatchTitleIds,
+  formatBeijingHHMM,
   MAX_DAILY_SWEEP_TIMES,
   MAX_PATROL_CONCURRENCY,
   LAST_SWEEP_COMPLETED_AT_SETTING_KEY,
@@ -897,24 +901,58 @@ async function Pan115Section() {
 async function DailySweepSection() {
   await connection();
   const repository = getWorkflowRepository();
-  const times = await getDailySweepTimes(repository);
-  const concurrency = await getPatrolConcurrency(repository);
-  const lastSweepAt = await repository.getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY);
+  const accountId = await getCurrentAccountId();
+  const [times, concurrency, intervalMinutes, specialWatchInterval, specialIds, lastSweepAt, trackedStates] =
+    await Promise.all([
+      getDailySweepTimes(repository),
+      getPatrolConcurrency(repository),
+      getPatrolIntervalMinutes(repository),
+      getSpecialWatchIntervalMinutes(repository),
+      accountId && accountId !== "acct_unauthenticated"
+        ? getSpecialWatchTitleIds(repository, accountId)
+        : Promise.resolve([]),
+      repository.getSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY),
+      accountId && accountId !== "acct_unauthenticated"
+        ? repository.listTrackedSeasonStates({ accountId, connectedStorageId: null })
+        : Promise.resolve([]),
+    ]);
   const { hhmm } = beijingDateTime();
 
-  const nextSlot = times.find((slot) => slot > hhmm) ?? times[0]!;
+  const titleById = new Map<string, { tmdbId: number; title: string }>();
+  for (const state of trackedStates) {
+    if (!titleById.has(state.title.id)) {
+      titleById.set(state.title.id, { tmdbId: state.title.tmdbId, title: state.title.title });
+    }
+  }
+  const specialWatchTitles = specialIds.map((titleId) => {
+    const info = titleById.get(titleId);
+    const m = /_(\d+)$/.exec(titleId);
+    return {
+      titleId,
+      tmdbId: info?.tmdbId ?? (m ? Number(m[1]) : 0),
+      title: info?.title ?? titleId,
+    };
+  });
+
   // 坏 ISO 串（手改/旧版遗留）会让 format() 抛 RangeError 炸掉整页 SSR——先验有效性。
   const lastSweepDate = lastSweepAt ? new Date(lastSweepAt) : null;
-  const lastLabel =
-    lastSweepDate && Number.isFinite(lastSweepDate.getTime())
-      ? new Intl.DateTimeFormat("zh-CN", {
-          timeZone: "Asia/Shanghai",
-          month: "numeric",
-          day: "numeric",
-          hour: "2-digit",
-          minute: "2-digit",
-        }).format(lastSweepDate)
-      : "尚未巡检";
+  const lastValid = Boolean(lastSweepDate && Number.isFinite(lastSweepDate.getTime()));
+  const lastLabel = lastValid
+    ? new Intl.DateTimeFormat("zh-CN", {
+        timeZone: "Asia/Shanghai",
+        month: "numeric",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      }).format(lastSweepDate!)
+    : "尚未巡检";
+
+  const nextSlot =
+    intervalMinutes > 0
+      ? lastValid
+        ? `${formatBeijingHHMM(new Date(lastSweepDate!.getTime() + intervalMinutes * 60_000))}（每 ${intervalMinutes >= 60 && intervalMinutes % 60 === 0 ? `${intervalMinutes / 60} 小时` : `${intervalMinutes} 分钟`}）`
+        : "即将巡检"
+      : (times.find((slot) => slot > hhmm) ?? times[0]!);
 
   return (
     <section className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
@@ -922,12 +960,18 @@ async function DailySweepSection() {
         <div>
           <h2 className="panel-title">
             <CalendarClock size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
-            每日定时巡检
+            定时巡检与特别关注
           </h2>
-          <p className="panel-note">在这些时间点自动追更：检查已追踪剧集，获取新播出或仍缺失的集数</p>
+          <p className="panel-note">自动检查在更剧集，支持按间隔循环巡检，并可为重点追更作品开启独立高频巡检</p>
         </div>
       </div>
-      <DailySweepForm initial={times} max={MAX_DAILY_SWEEP_TIMES} />
+      <DailySweepForm
+        initial={times}
+        max={MAX_DAILY_SWEEP_TIMES}
+        initialIntervalMinutes={intervalMinutes}
+        initialSpecialWatchIntervalMinutes={specialWatchInterval}
+        specialWatchTitles={specialWatchTitles}
+      />
       <PatrolConcurrencyForm initial={concurrency} max={MAX_PATROL_CONCURRENCY} />
       <div
         style={{

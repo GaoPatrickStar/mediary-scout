@@ -293,6 +293,7 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
     vi.doMock("./workflow-runtime", () => ({
       runNextQueuedWorkflow: vi.fn(async () => ({ status: "idle" })),
       runScheduledType3: spy,
+      runSpecialWatchType3: vi.fn(async () => ({ skipped: "no_special_watch", outcomes: [] })),
       runAutoUpdateIfDue: vi.fn(async () => undefined),
       runTmdbEnrichmentWarmIfDue: vi.fn(async () => undefined),
       recoverOrphanedRuns: vi.fn(async () => 0),
@@ -313,6 +314,7 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
     vi.doMock("./workflow-runtime", () => ({
       runNextQueuedWorkflow: vi.fn(async () => ({ status: "idle" })),
       runScheduledType3: vi.fn(async () => ({ outcomes: [] })),
+      runSpecialWatchType3: vi.fn(async () => ({ skipped: "no_special_watch", outcomes: [] })),
       runAutoUpdateIfDue,
       runTmdbEnrichmentWarmIfDue,
       recoverOrphanedRuns: vi.fn(async () => 0),
@@ -331,6 +333,7 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
       runNextQueuedWorkflow,
       getWorkerConcurrency,
       runScheduledType3: vi.fn(async () => ({ outcomes: [] })),
+      runSpecialWatchType3: vi.fn(async () => ({ skipped: "no_special_watch", outcomes: [] })),
       runAutoUpdateIfDue: vi.fn(async () => undefined),
       runTmdbEnrichmentWarmIfDue: vi.fn(async () => undefined),
       recoverOrphanedRuns: vi.fn(async () => 0),

@@ -19,8 +19,10 @@ export interface DrainDeps {
   /** Claim+run the next queued workflow; "idle" means nothing claimable. The drain
    *  passes its drive filter and learns the claimed run's drive through `claim`. */
   runNext: (claim?: QueueClaimOptions) => Promise<{ status: string }>;
-  /** The daily 巡检 — self-gated to run at most once per day after the set time. */
+  /** The daily/interval 巡检 — self-gated to run when due. */
   runScheduled: () => Promise<unknown>;
+  /** High-frequency 特别关注 巡检 (default 5 min) — self-gated, optional so existing tests stay unchanged. */
+  runSpecialWatch?: (() => Promise<unknown>) | undefined;
   /** Safety cap on runs per tick so a never-idle queue can't spin forever. */
   maxDrains?: number;
   /** Whether any drive is connected. When provided and false (a fresh instance
@@ -81,6 +83,15 @@ export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
     return 0;
   }
   const drained = await drainQueue(deps);
+  if (deps.runSpecialWatch) {
+    try {
+      await deps.runSpecialWatch();
+    } catch (error) {
+      console.error(
+        `[background-worker] special-watch sweep failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   try {
     await deps.runScheduled();
   } catch (error) {
@@ -197,8 +208,10 @@ let started = false;
 export interface WorkerRuntime {
   /** Claim+run the next queued workflow; "idle" = nothing claimable (see DrainDeps). */
   runNext: (claim?: QueueClaimOptions) => Promise<{ status: string }>;
-  /** Self-gated daily 巡检. */
+  /** Self-gated daily/interval 巡检. */
   runScheduled: () => Promise<unknown>;
+  /** Self-gated high-frequency 特别关注 巡检 (optional). */
+  runSpecialWatch?: () => Promise<unknown>;
   /** Requeue orphaned "running" runs left by a dead worker; returns the count. */
   recover: () => Promise<number>;
   /** Whether any drive is connected (gates the tick — see DrainDeps). Optional so
@@ -222,6 +235,7 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
   const {
     runNextQueuedWorkflow,
     runScheduledType3,
+    runSpecialWatchType3,
     runAutoUpdateIfDue,
     runTmdbEnrichmentWarmIfDue,
     recoverOrphanedRuns,
@@ -232,6 +246,7 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
     runNext: (claim) => runNextQueuedWorkflow(claim),
     concurrency: () => getWorkerConcurrency(),
     runScheduled: () => runScheduledType3(),
+    runSpecialWatch: () => runSpecialWatchType3(),
     autoUpdate: () => runAutoUpdateIfDue(),
     warmEnrichment: () => runTmdbEnrichmentWarmIfDue(),
     recover: () => recoverOrphanedRuns(),
@@ -300,6 +315,7 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
         const drained = await drainQueueOnce({
           runNext: runtime.runNext,
           runScheduled: runtime.runScheduled,
+          runSpecialWatch: runtime.runSpecialWatch,
           isDriveConfigured: runtime.isDriveConfigured,
           autoUpdate: runtime.autoUpdate,
           warmEnrichment: runtime.warmEnrichment,

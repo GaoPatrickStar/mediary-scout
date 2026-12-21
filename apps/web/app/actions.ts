@@ -544,6 +544,87 @@ export async function savePatrolConcurrencyAction(value: number): Promise<PushSe
   }
 }
 
+export async function savePatrolIntervalAction(minutes: number): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      getWorkflowRepository,
+      PATROL_INTERVAL_MINUTES_SETTING_KEY,
+      MIN_PATROL_INTERVAL_MINUTES,
+      MAX_PATROL_INTERVAL_MINUTES,
+    } = await import("../lib/workflow-runtime");
+    if (
+      !Number.isInteger(minutes) ||
+      (minutes !== 0 && (minutes < MIN_PATROL_INTERVAL_MINUTES || minutes > MAX_PATROL_INTERVAL_MINUTES))
+    ) {
+      return {
+        success: false,
+        message: `间隔须为 0（按固定时间点）或 ${MIN_PATROL_INTERVAL_MINUTES}–${MAX_PATROL_INTERVAL_MINUTES} 分钟`,
+      };
+    }
+    await getWorkflowRepository().setSetting(PATROL_INTERVAL_MINUTES_SETTING_KEY, String(minutes));
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `保存失败：${String(error)}` };
+  }
+}
+
+export async function saveSpecialWatchIntervalAction(minutes: number): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      getWorkflowRepository,
+      SPECIAL_WATCH_INTERVAL_MINUTES_SETTING_KEY,
+      MIN_SPECIAL_WATCH_INTERVAL_MINUTES,
+      MAX_SPECIAL_WATCH_INTERVAL_MINUTES,
+    } = await import("../lib/workflow-runtime");
+    if (
+      !Number.isInteger(minutes) ||
+      minutes < MIN_SPECIAL_WATCH_INTERVAL_MINUTES ||
+      minutes > MAX_SPECIAL_WATCH_INTERVAL_MINUTES
+    ) {
+      return {
+        success: false,
+        message: `特别关注间隔须在 ${MIN_SPECIAL_WATCH_INTERVAL_MINUTES}–${MAX_SPECIAL_WATCH_INTERVAL_MINUTES} 分钟之间`,
+      };
+    }
+    await getWorkflowRepository().setSetting(SPECIAL_WATCH_INTERVAL_MINUTES_SETTING_KEY, String(minutes));
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `保存失败：${String(error)}` };
+  }
+}
+
+export async function toggleSpecialWatchAction(
+  titleId: string,
+): Promise<PushSettingsActionResult & { active?: boolean }> {
+  assertNotDemo();
+  const cleanId = typeof titleId === "string" ? titleId.trim() : "";
+  if (!/^tmdb_(?:tv|movie|anime)_\d+$/.test(cleanId)) {
+    return { success: false, message: "无效的作品标识" };
+  }
+  try {
+    const {
+      getWorkflowRepository,
+      getCurrentAccountId,
+      getSpecialWatchTitleIds,
+      setSpecialWatchTitleIds,
+    } = await import("../lib/workflow-runtime");
+    const accountId = await getCurrentAccountId();
+    if (!accountId || accountId === "acct_unauthenticated") {
+      return { success: false, message: "请先登录" };
+    }
+    const repo = getWorkflowRepository();
+    const current = await getSpecialWatchTitleIds(repo, accountId);
+    const exists = current.includes(cleanId);
+    const next = exists ? current.filter((id) => id !== cleanId) : [...current, cleanId];
+    await setSpecialWatchTitleIds(repo, accountId, next);
+    return { success: true, active: !exists };
+  } catch (error) {
+    return { success: false, message: `操作失败：${String(error)}` };
+  }
+}
+
 /** 手动触发一次全量巡检（force：跑完整 sweep 但不认领定时 slot，run-now 不吞计划）。 */
 export async function runPatrolNowAction(): Promise<PushSettingsActionResult & { checked?: number }> {
   assertNotDemo();

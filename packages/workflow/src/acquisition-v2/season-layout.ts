@@ -36,9 +36,34 @@ const SEASON_LAYOUT_OVERRIDES: Record<string, SeasonLayoutOverride> = {
     note: "现在就出发 S3：第1–10期上/下共 20 集正片（TheTVDB/WeTV/豆瓣一致，2025-12-28 收官）；TMDB 的 E21–E47、E60–E72 是占位集；加更/花絮/先导属附加内容。",
     verifiedAt: "2026-12-20",
   },
+  "112732_s2": {
+    officialEpisodeCount: 23,
+    note: "哈哈哈哈哈 S2：23 集有日期正片/先导（2022-01-30 收官）；TMDB 尾部 15 条无日期占位集。",
+    verifiedAt: "2026-12-21",
+  },
+  "112732_s3": {
+    officialEpisodeCount: 25,
+    note: "哈哈哈哈哈 S3：25 集正片已收官（2023-05-19 收官，123 盘 25 集含先导/正片全齐）；TMDB 尾部无日期占位集到 E38。",
+    verifiedAt: "2026-12-21",
+  },
+  "112732_s4": {
+    officialEpisodeCount: 25,
+    note: "哈哈哈哈哈 S4：25 集正片（2024-06-09 收官）；TMDB 尾部 E26–E46 为无日期占位集。",
+    verifiedAt: "2026-12-21",
+  },
   "112732_s5": {
     officialEpisodeCount: 24,
     note: "哈哈哈哈哈 S5：第1–12期上/下共 24 集正片（TMDB 最后有日期的一集 E24 第12期下·2025五哈毕业歌会，2025-06-29 收官）；TMDB 的 E25–E36 是无日期占位集。",
+    verifiedAt: "2026-12-21",
+  },
+  "112732_s6": {
+    officialEpisodeCount: 24,
+    note: "哈哈哈哈哈 S6：第1–12期上/下共 24 集正片（2026-06-21 收官）；TMDB 尾部 E25–E36 为无日期占位集。",
+    verifiedAt: "2026-12-21",
+  },
+  "45279_s6": {
+    officialEpisodeCount: 25,
+    note: "秦时明月 S6：TMDB 状态已 Ended，E25（2021-03-11）收官；E26 无播出日期占位不计入追更。",
     verifiedAt: "2026-12-21",
   },
   "231620_s4": {
