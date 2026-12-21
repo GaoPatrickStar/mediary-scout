@@ -572,7 +572,7 @@ describe("TmdbMetadataProvider", () => {
     expect(atMidnight.season.latestAiredEpisode).toBe(1);
   });
 
-  it("keeps TMDB's season-local last_episode_to_air as the main path", async () => {
+  it("advances past a lagging last_episode_to_air when season episode air_date has already arrived in UTC", async () => {
     const provider = new TmdbMetadataProvider({
       readToken: "token",
       fetchJson: async (url) => {
@@ -606,17 +606,39 @@ describe("TmdbMetadataProvider", () => {
       },
     });
 
-    const target = await prepareTrackingTarget({
+    // At 2026-01-22T11:30Z (19:30 CST), E4 air_date <= utcToday even if last_episode_to_air lags at E3
+    const onAirDay = await prepareTrackingTarget({
       tmdbId: 100,
       mediaType: "tv",
       seasonNumber: 1,
       qualityPreference: "4K",
       metadataProvider: provider,
-      now: new Date("2026-02-01T00:00:00Z"),
+      now: new Date("2026-01-22T11:30:00Z"),
     });
+    expect(onAirDay.season.latestAiredEpisode).toBe(4);
+    expect(onAirDay.season.totalEpisodes).toBe(5);
 
-    expect(target.season.latestAiredEpisode).toBe(3);
-    expect(target.season.totalEpisodes).toBe(5);
+    // Before E4's UTC date, stays at E3
+    const beforeAirDay = await prepareTrackingTarget({
+      tmdbId: 100,
+      mediaType: "tv",
+      seasonNumber: 1,
+      qualityPreference: "4K",
+      metadataProvider: provider,
+      now: new Date("2026-01-21T22:00:00Z"),
+    });
+    expect(beforeAirDay.season.latestAiredEpisode).toBe(3);
+
+    // If last_episode_to_air is ahead of season air_date (e.g. missing air_date on E4), summary still wins
+    const summaryAhead = await prepareTrackingTarget({
+      tmdbId: 100,
+      mediaType: "tv",
+      seasonNumber: 1,
+      qualityPreference: "4K",
+      metadataProvider: provider,
+      now: new Date("2026-01-10T00:00:00Z"),
+    });
+    expect(summaryAhead.season.latestAiredEpisode).toBe(3);
   });
 });
 
@@ -1040,6 +1062,21 @@ describe("TmdbMetadataProvider multi-access fallback", () => {
     });
     await provider.getMovieDetails(1);
     expect(seen[0]?.Authorization).toBe("Bearer legacy");
+  });
+
+  it("sends a 32-hex TMDB v3 API key via ?api_key= instead of Authorization Bearer", async () => {
+    const calls: Array<{ url: string; auth: string | undefined }> = [];
+    const v3Key = "0123456789abcdef0123456789abcdef";
+    const provider = new TmdbMetadataProvider({
+      accesses: [{ baseURL: "https://api.themoviedb.org/3", readToken: v3Key }],
+      fetchJson: async (url, init) => {
+        calls.push({ url, auth: init.headers.Authorization });
+        return movieJson(1);
+      },
+    });
+    await provider.getMovieDetails(1);
+    expect(calls[0]?.auth).toBeUndefined();
+    expect(calls[0]?.url).toContain(`api_key=${v3Key}`);
   });
 });
 

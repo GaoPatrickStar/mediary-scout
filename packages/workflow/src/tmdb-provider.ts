@@ -62,6 +62,13 @@ function normalizeAccess(access: TmdbAccess): TmdbAccess {
   return access.readToken === undefined ? { baseURL } : { baseURL, readToken: access.readToken };
 }
 
+/** TMDB v3 API keys are 32-char hex strings sent via `?api_key=`, whereas v4 Read Access Tokens
+ *  are JWTs sent via `Authorization: Bearer`. Detecting 32-hex keys here lets users paste either
+ *  credential in Settings without silently 401-falling-back to the caching proxy. */
+export function isTmdbV3ApiKey(token: string): boolean {
+  return /^[0-9a-f]{32}$/i.test(token.trim());
+}
+
 /** Try each access in order; first success wins, all-fail throws. This is the
  *  one chokepoint where user-key → proxy fallback lives.
  *
@@ -93,11 +100,16 @@ async function fetchViaAccessChain(
     (error instanceof Error && error.name === "TimeoutError") || /timeout/i.test(String(error));
   const tryOnce = async (list: TmdbAccess[]): Promise<{ ok: true; value: unknown } | { ok: false }> => {
     for (const access of list) {
-      const url = `${access.baseURL}/${path}?${new URLSearchParams(query).toString()}`;
+      const params = new URLSearchParams(query);
       const headers: Record<string, string> = { "Content-Type": "application/json;charset=utf-8" };
       if (access.readToken !== undefined) {
-        headers.Authorization = `Bearer ${access.readToken}`;
+        if (isTmdbV3ApiKey(access.readToken)) {
+          params.set("api_key", access.readToken.trim());
+        } else {
+          headers.Authorization = `Bearer ${access.readToken}`;
+        }
       }
+      const url = `${access.baseURL}/${path}?${params.toString()}`;
       // Per-hop timeout: the DIRECT api.themoviedb.org hop keeps the fail-fast
       // budget (a GFW-blackholed connection must not stall the chain — #68/#69);
       // any OTHER hop is a proxy we chose on purpose (CF Worker / self-hosted),
@@ -1001,15 +1013,16 @@ function latestAiredEpisodeForSeason(
   now: Date,
 ): number {
   const lastEpisode = details.last_episode_to_air;
-  if (lastEpisode?.season_number === seasonNumber && lastEpisode.episode_number !== undefined) {
-    return lastEpisode.episode_number;
-  }
+  const summaryLatest =
+    lastEpisode?.season_number === seasonNumber && lastEpisode.episode_number !== undefined
+      ? lastEpisode.episode_number
+      : 0;
   const utcToday = now.toISOString().slice(0, 10);
   // The patrol normally runs at 06:00 China time (22:00 UTC the previous day),
-  // so a UTC date keeps an episode dated today in Asia from being counted too early.
-  // Having an air_date is not having aired: TMDB publishes schedules in advance,
-  // and last_episode_to_air lags at a season premiere and for brand-new shows.
-  return Math.max(
+  // so a UTC date keeps an episode dated today in Asia from being counted too early,
+  // while still catching episodes whose air_date has already arrived in UTC even when
+  // TMDB's summary `last_episode_to_air` (or a caching proxy) lags behind.
+  const airedByDate = Math.max(
     0,
     ...(seasonDetails.episodes ?? [])
       .filter(
@@ -1020,6 +1033,7 @@ function latestAiredEpisodeForSeason(
       )
       .map((episode) => episode.episode_number ?? 0),
   );
+  return Math.max(summaryLatest, airedByDate);
 }
 
 function normalizeTitle(value: string): string {
