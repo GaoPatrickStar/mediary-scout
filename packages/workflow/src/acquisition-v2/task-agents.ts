@@ -325,7 +325,7 @@ function subtitleSnapshotPointer(options: TaskAgentPromptOptions): string {
   if (!options.subtitle || !options.subtitleCandidateCount) {
     return "";
   }
-  return `\n📋 SUBTITLE SNAPSHOT (字幕活期文档): The system has already pre-searched assrt.net for this title and found ${options.subtitleCandidateCount} subtitle packages. After the video lands, call viewSubtitleSnapshot() (free, read-only) and follow the "subtitle" skill section — pick ONE package and call transferSubtitle(candidateId) to save it into the local subtitle volume (works for all 6 drives; no cloud upload or rename needed). Subtitles are a SOFT goal: never let them block or delay the video.\n`;
+  return `\n📋 SUBTITLE SNAPSHOT (字幕活期文档): The system has already pre-searched assrt.net for this title and found ${options.subtitleCandidateCount} subtitle packages. After the video lands, call viewSubtitleSnapshot() (free, read-only) and follow the "subtitle" skill section — if the pre-search is flooded by spinoffs/wrong works or lacks packages for some seasons, call searchSubtitles(keyword) with a season qualifier (e.g. "片名 S01") or original/English title, then call transferSubtitle({ candidateId, season? }) to save the chosen package(s) into the local subtitle volume (works for all 6 drives; no cloud upload or rename needed). Subtitles are a SOFT goal: never let them block or delay the video.\n`;
 }
 
 export function buildTvAnimeSystemPrompt(options: TaskAgentPromptOptions): string {

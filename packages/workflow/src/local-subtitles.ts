@@ -65,6 +65,7 @@ export interface LocalSubtitleLandingPort {
     candidateId: number;
     files: AssrtSubtitleFile[];
     refreshFiles?: () => Promise<AssrtSubtitleFile[]>;
+    defaultSeasonNumber?: number;
   }): Promise<LocalSubtitleLandResult>;
 }
 
@@ -567,7 +568,7 @@ export function resolveSubtitleTargetForFile(input: {
   const fallbackSeason =
     input.defaultSeasonNumber ??
     (input.allowedSeasons && input.allowedSeasons.length === 1 ? input.allowedSeasons[0] : undefined);
-  if (fallbackSeason !== undefined && fallbackSeason >= 0) {
+  if (fallbackSeason !== undefined && fallbackSeason >= 0 && (!allowedSet || allowedSet.has(fallbackSeason))) {
     const code = inferSubtitleEpisodeCode(path.win32.basename(input.fileName), fallbackSeason);
     if (code) {
       return { seasonNumber: fallbackSeason, episodeCode: code };
@@ -1253,8 +1254,9 @@ export function createLocalSubtitleLandingPort(input: {
   fetchBinary?: SubtitleBinaryFetcher;
 }): LocalSubtitleLandingPort {
   return {
-    landAssrtFiles: ({ candidateId, files, refreshFiles }) =>
-      ingestAssrtSubtitlePackage({
+    landAssrtFiles: ({ candidateId, files, refreshFiles, defaultSeasonNumber }) => {
+      const effectiveDefaultSeason = defaultSeasonNumber ?? input.defaultSeasonNumber;
+      return ingestAssrtSubtitlePackage({
         repository: input.repository,
         accountId: input.accountId,
         tmdbId: input.tmdbId,
@@ -1263,9 +1265,10 @@ export function createLocalSubtitleLandingPort(input: {
         files,
         ...(refreshFiles ? { refreshFiles } : {}),
         ...(input.allowedSeasons !== undefined ? { allowedSeasons: input.allowedSeasons } : {}),
-        ...(input.defaultSeasonNumber !== undefined ? { defaultSeasonNumber: input.defaultSeasonNumber } : {}),
+        ...(effectiveDefaultSeason !== undefined ? { defaultSeasonNumber: effectiveDefaultSeason } : {}),
         ...(input.rootDir !== undefined ? { rootDir: input.rootDir } : {}),
         ...(input.fetchBinary !== undefined ? { fetchBinary: input.fetchBinary } : {}),
-      }),
+      });
+    },
   };
 }

@@ -9,6 +9,7 @@ describe("subtitle skill section", () => {
   it("readSkillSection('subtitle') returns the local-volume subtitle playbook body", () => {
     const body = readSkillSection("subtitle");
     expect(body).toContain("viewSubtitleSnapshot");
+    expect(body).toContain("searchSubtitles");
     expect(body).toContain("transferSubtitle");
     expect(body).toMatch(/local|本地/i);
     expect(body).toMatch(/soft|不阻塞|does not block/i); // soft-fail philosophy

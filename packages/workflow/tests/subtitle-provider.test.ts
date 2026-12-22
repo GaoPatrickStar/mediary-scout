@@ -1,5 +1,31 @@
-import { describe, expect, it } from "vitest";
-import { AssrtSubtitleProvider, type AssrtFetchJson } from "../src/subtitle-provider.js";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  AssrtRateLimitError,
+  AssrtSubtitleProvider,
+  resetSharedAssrtPacers,
+  type AssrtClock,
+  type AssrtFetchJson,
+} from "../src/subtitle-provider.js";
+
+function makeFakeClock(): { clock: AssrtClock; sleeps: number[]; nowMs: () => number } {
+  let current = 1_000_000;
+  const sleeps: number[] = [];
+  return {
+    clock: {
+      now: () => current,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+        current += ms;
+      },
+    },
+    sleeps,
+    nowMs: () => current,
+  };
+}
+
+afterEach(() => {
+  resetSharedAssrtPacers();
+});
 
 function fakeFetch(byUrl: Record<string, unknown>): AssrtFetchJson {
   return async (url: string) => {
@@ -138,5 +164,85 @@ describe("AssrtSubtitleProvider.search — community-pick evidence fields", () =
     });
     const out = await provider.search("k");
     expect(Object.keys(out[0]!).sort()).toEqual(["id", "lang", "title"]);
+  });
+});
+
+describe("AssrtSubtitleProvider — pacing & rate-limit handling", () => {
+  it("spaces consecutive requests by minIntervalMs and serializes concurrent calls on the same token", async () => {
+    const { clock, sleeps } = makeFakeClock();
+    const callTimes: number[] = [];
+    const fetchJson: AssrtFetchJson = async () => {
+      callTimes.push(clock.now());
+      return { status: 0, sub: { subs: [{ id: callTimes.length, videoname: "V", native_name: "N", lang: { desc: "简" } }] } };
+    };
+    const p1 = new AssrtSubtitleProvider({
+      token: "shared-tok",
+      fetchJson,
+      clock,
+      minIntervalMs: 10_500,
+      shareTokenPacer: true,
+    });
+    const p2 = new AssrtSubtitleProvider({
+      token: "shared-tok",
+      fetchJson,
+      clock,
+      minIntervalMs: 10_500,
+      shareTokenPacer: true,
+    });
+
+    await Promise.all([p1.search("a"), p2.search("b")]);
+    expect(callTimes).toEqual([1_000_000, 1_010_500]);
+    expect(sleeps).toEqual([10_500]);
+  });
+
+  it("retries once on status 30900 / result:null / AssrtRateLimitError and succeeds on recovery", async () => {
+    const { clock, sleeps } = makeFakeClock();
+    let calls = 0;
+    const provider = new AssrtSubtitleProvider({
+      token: "T",
+      clock,
+      minIntervalMs: 0,
+      rateLimitRetryDelaysMs: [11_000],
+      fetchJson: async () => {
+        calls += 1;
+        if (calls === 1) return { status: 0, sub: { result: null } };
+        return {
+          status: 0,
+          sub: { subs: [{ id: 572290, videoname: "The.Walking.Dead.S01", native_name: "行尸走肉 第一季", lang: { desc: "双语" } }] },
+        };
+      },
+    });
+
+    const res = await provider.searchWithMeta("行尸走肉 S01");
+    expect(calls).toBe(2);
+    expect(sleeps).toEqual([11_000]);
+    expect(res.rateLimited).toBe(false);
+    expect(res.candidates).toHaveLength(1);
+    expect(res.candidates[0]!.id).toBe(572290);
+  });
+
+  it("distinguishes persistent rate limiting from genuine empty results in searchWithMeta and detailWithMeta", async () => {
+    const { clock, sleeps } = makeFakeClock();
+    const rateLimitedProvider = new AssrtSubtitleProvider({
+      token: "T",
+      clock,
+      minIntervalMs: 0,
+      rateLimitRetryDelaysMs: [5_000],
+      fetchJson: async () => {
+        throw new AssrtRateLimitError("HTTP 429", 429);
+      },
+    });
+
+    const searchRes = await rateLimitedProvider.searchWithMeta("行尸走肉");
+    expect(searchRes).toEqual({ candidates: [], rateLimited: true });
+    const detailRes = await rateLimitedProvider.detailWithMeta(572290);
+    expect(detailRes).toEqual({ files: [], rateLimited: true });
+    expect(sleeps).toEqual([5_000, 5_000]);
+
+    const emptyProvider = new AssrtSubtitleProvider({
+      token: "T",
+      fetchJson: fakeFetch({ "sub/search": { status: 0, sub: { subs: {}, result: "succeed" } } }),
+    });
+    expect(await emptyProvider.searchWithMeta("不存在的剧")).toEqual({ candidates: [], rateLimited: false });
   });
 });

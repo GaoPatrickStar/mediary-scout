@@ -373,8 +373,10 @@ export interface TaskSandboxOptions {
   subtitleFallback?: boolean;
   /** assrt subtitle provider — when present alongside localSubtitlePort on a
    *  non-CN run, the orchestrator pre-warms a subtitle snapshot and the agent gets
-   *  viewSubtitleSnapshot / transferSubtitle tools. Undefined = no subtitle flow. */
+   *  viewSubtitleSnapshot / searchSubtitles / transferSubtitle tools. Undefined = no subtitle flow. */
   subtitleProvider?: AssrtProviderPort;
+  /** Cap on agent-initiated searchSubtitles calls for this run (default 4). */
+  subtitleSearchBudget?: number;
   /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
   localSubtitlePort?: LocalSubtitleLandingPort;
   /** The task's fine-grained search profile — enables the anime taboo-keyword
@@ -557,9 +559,19 @@ export class TaskSandbox {
   private subtitleProvider: TaskSandboxOptions["subtitleProvider"];
   /** Local persistent-volume subtitle landing port (all 6 drives, zero cloud quota). */
   private readonly localSubtitlePort: TaskSandboxOptions["localSubtitlePort"];
-  /** Pre-warmed assrt candidates (id + title + lang), like rawSnapshot for video.
-   *  Reassigned by primeSubtitleSnapshot, so NOT readonly. */
+  /** Pre-warmed + searchSubtitles-merged assrt candidates (id + title + lang).
+   *  Reassigned by primeSubtitleSnapshot and appended to by searchSubtitles. */
   private subtitleSnapshot: AssrtCandidate[] | null = null;
+  /** Keyword(s) used by primeSubtitleSnapshot (for diagnostic rendering). */
+  private subtitlePrimedKeywords: string[] = [];
+  /** Set when primeSubtitleSnapshot hit assrt rate limiting. */
+  private subtitlePrimedRateLimited = false;
+  /** Normalized keywords already queried on assrt in this run (prevents duplicate calls). */
+  private readonly seenSubtitleKeywords = new Set<string>();
+  /** Cap on agent-initiated searchSubtitles calls (soft-fail ceiling). */
+  private readonly subtitleSearchBudget: number;
+  /** Number of agent-initiated searchSubtitles calls used so far. */
+  private subtitleSearchCount = 0;
   /** 病3: 待消化的上一大快照（换词搜索时提醒一次，随即清空）。 */
   private pendingDigest: { keyword: string; count: number } | null = null;
   /** 病4: 本任务的审计事件（no_coverage 上报/dedup 重复/禁忌词警告）。runner 持久化到 workflowRun.auditEvents。 */
@@ -666,6 +678,10 @@ export class TaskSandbox {
         ? Math.trunc(options.canonicalYear)
         : undefined;
     this.subtitleProvider = options.subtitleProvider;
+    this.subtitleSearchBudget =
+      typeof options.subtitleSearchBudget === "number" && Number.isFinite(options.subtitleSearchBudget) && options.subtitleSearchBudget >= 0
+        ? Math.trunc(options.subtitleSearchBudget)
+        : 4;
     this.localSubtitlePort = options.localSubtitlePort;
     this.memory = options.memory;
     this.replace = options.replace;
@@ -3199,33 +3215,28 @@ export class TaskSandbox {
     return { snapshotId, document, candidateCount: total };
   }
 
-  /** Pre-warm the assrt subtitle snapshot (system-initiated, like primeRawSnapshot).
-   *  Stores candidates so viewSubtitleSnapshot can render them repeatedly for free.
-   *  Soft-fails (empty snapshot) on any provider miss — never throws, so a flaky
-   *  assrt / a no-result search never blocks the video task. */
-  async primeSubtitleSnapshot(
-    keyword: string,
-    provider: AssrtProviderPort,
-  ): Promise<void> {
-    this.subtitleProvider = provider;
-    try {
-      this.subtitleSnapshot = await provider.search(keyword);
-    } catch {
-      this.subtitleSnapshot = [];
-    }
+  private normalizeSubtitleKeyword(raw: string): string {
+    return raw.trim().replace(/\s+/g, " ").toLowerCase();
   }
 
-  /** Read-only view of the pre-warmed subtitle candidates as a structured doc.
-   *  Free, repeatable. The agent reads this to pick which subtitle package to land. */
-  viewSubtitleSnapshot(): { document: string; candidateCount: number } {
-    if (!this.subtitleSnapshot || this.subtitleSnapshot.length === 0) {
-      return {
-        document: "No subtitle candidates were found for this title on assrt.net. Subtitles are optional — proceed with the video alone; do not block or retry on this.",
-        candidateCount: 0,
-      };
+  private mergeSubtitleCandidates(incoming: readonly AssrtCandidate[]): { addedCount: number; totalCount: number } {
+    if (!this.subtitleSnapshot) {
+      this.subtitleSnapshot = [];
     }
-    const candidates = this.subtitleSnapshot;
-    let document = `📋 Subtitle snapshot (${candidates.length} candidates from assrt.net; ★=社区评分,组=字幕组 — 大家验证过的证据,语义权衡用):\n\n`;
+    const existingIds = new Set(this.subtitleSnapshot.map((c) => c.id));
+    let addedCount = 0;
+    for (const candidate of incoming) {
+      if (!existingIds.has(candidate.id)) {
+        existingIds.add(candidate.id);
+        this.subtitleSnapshot.push(candidate);
+        addedCount += 1;
+      }
+    }
+    return { addedCount, totalCount: this.subtitleSnapshot.length };
+  }
+
+  private renderSubtitleCandidateLines(candidates: readonly AssrtCandidate[]): string {
+    let lines = "";
     for (const candidate of candidates) {
       const lang = candidate.lang ? ` [${candidate.lang}]` : "";
       const evidence = [
@@ -3235,9 +3246,240 @@ export class TaskSandbox {
       ]
         .filter(Boolean)
         .join(" · ");
-      document += `[${candidate.id}] ${candidate.title}${lang}${evidence ? ` (${evidence})` : ""}\n`;
+      lines += `[${candidate.id}] ${candidate.title}${lang}${evidence ? ` (${evidence})` : ""}\n`;
+    }
+    return lines;
+  }
+
+  private async runAssrtSearch(
+    provider: AssrtProviderPort,
+    keyword: string,
+  ): Promise<{ candidates: AssrtCandidate[]; rateLimited: boolean }> {
+    if (provider.searchWithMeta) {
+      return provider.searchWithMeta(keyword);
+    }
+    const candidates = await provider.search(keyword);
+    return { candidates, rateLimited: false };
+  }
+
+  private async runAssrtDetail(
+    provider: AssrtProviderPort,
+    candidateId: number,
+  ): Promise<{ files: AssrtSubtitleFile[]; rateLimited: boolean }> {
+    if (provider.detailWithMeta) {
+      return provider.detailWithMeta(candidateId);
+    }
+    const files = await provider.detail(candidateId);
+    return { files, rateLimited: false };
+  }
+
+  /** Pre-warm the assrt subtitle snapshot (system-initiated, like primeRawSnapshot).
+   *  Accepts a single keyword or an ordered fallback list (e.g. ["行尸走肉 S01", "行尸走肉"]):
+   *  stops at the first keyword that yields candidates or hits rate limiting.
+   *  Soft-fails (empty snapshot) on any provider miss — never throws, so a flaky
+   *  assrt / a no-result search never blocks the video task. */
+  async primeSubtitleSnapshot(
+    keyword: string | readonly string[],
+    provider: AssrtProviderPort,
+  ): Promise<{ candidateCount: number; rateLimited: boolean }> {
+    this.subtitleProvider = provider;
+    this.subtitleSnapshot = [];
+    this.subtitlePrimedKeywords = [];
+    this.subtitlePrimedRateLimited = false;
+    this.seenSubtitleKeywords.clear();
+    this.subtitleSearchCount = 0;
+
+    const rawList = typeof keyword === "string" ? [keyword] : [...keyword];
+    const keywords: string[] = [];
+    const seenInput = new Set<string>();
+    for (const item of rawList) {
+      const trimmed = item.trim();
+      const norm = this.normalizeSubtitleKeyword(trimmed);
+      if (!norm || seenInput.has(norm)) continue;
+      seenInput.add(norm);
+      keywords.push(trimmed);
+    }
+
+    for (const kw of keywords) {
+      this.subtitlePrimedKeywords.push(kw);
+      const norm = this.normalizeSubtitleKeyword(kw);
+      try {
+        const res = await this.runAssrtSearch(provider, kw);
+        if (res.rateLimited) {
+          this.subtitlePrimedRateLimited = true;
+          break;
+        }
+        this.seenSubtitleKeywords.add(norm);
+        if (res.candidates.length > 0) {
+          this.mergeSubtitleCandidates(res.candidates);
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+    return {
+      candidateCount: this.subtitleSnapshot.length,
+      rateLimited: this.subtitlePrimedRateLimited,
+    };
+  }
+
+  /** Read-only view of the pre-warmed (plus any searchSubtitles-merged) subtitle candidates.
+   *  Free, repeatable. The agent reads this to pick which subtitle package to land. */
+  viewSubtitleSnapshot(): { document: string; candidateCount: number } {
+    const remaining = Math.max(0, this.subtitleSearchBudget - this.subtitleSearchCount);
+    const primedLabel =
+      this.subtitlePrimedKeywords.length > 0 ? ` (${this.subtitlePrimedKeywords.join(" → ")})` : "";
+    if (!this.subtitleSnapshot || this.subtitleSnapshot.length === 0) {
+      const budgetHint =
+        remaining > 0
+          ? ` You may call searchSubtitles(keyword) with a season qualifier (e.g. "片名 S01") or original/English title (${remaining}/${this.subtitleSearchBudget} subtitle searches left), or proceed with the video alone.`
+          : " Subtitles are optional — proceed with the video alone; do not block or retry on this.";
+      const reason = this.subtitlePrimedRateLimited
+        ? `assrt.net pre-search${primedLabel} hit rate limits and returned no candidates.`
+        : `No subtitle candidates were found by pre-search${primedLabel} on assrt.net.`;
+      return {
+        document: `${reason}${budgetHint}`,
+        candidateCount: 0,
+      };
+    }
+    const candidates = this.subtitleSnapshot;
+    let document = `📋 Subtitle snapshot (${candidates.length} candidates from assrt.net; ★=社区评分,组=字幕组 — 大家验证过的证据,语义权衡用):\n\n`;
+    document += this.renderSubtitleCandidateLines(candidates);
+    if (remaining > 0) {
+      document += `\n(若上述候选全是衍生剧/错剧，或缺少所需季的字幕包，可用 searchSubtitles 补搜带季号/原名的关键词；剩余补搜次数: ${remaining}/${this.subtitleSearchBudget})`;
     }
     return { document, candidateCount: candidates.length };
+  }
+
+  /** Agent-initiated targeted assrt search (e.g. adding season "S01" or English title when
+   *  the bare-title snapshot is flooded by spinoffs or missing seasons for a multi-season run).
+   *  Merges newly discovered candidates into this.subtitleSnapshot so transferSubtitle accepts them. */
+  async searchSubtitles(input: {
+    keyword: string;
+  }): Promise<{
+    status: "succeeded" | "cached" | "rate_limited" | "budget_exhausted" | "failed";
+    keyword: string;
+    candidateCount: number;
+    addedCount: number;
+    totalSnapshotCount: number;
+    remainingSearches: number;
+    document: string;
+    notice?: string;
+  }> {
+    const keyword = input.keyword.trim();
+    const totalNow = this.subtitleSnapshot?.length ?? 0;
+    const remainingNow = Math.max(0, this.subtitleSearchBudget - this.subtitleSearchCount);
+
+    if (!this.subtitleProvider) {
+      return {
+        status: "failed",
+        keyword,
+        candidateCount: 0,
+        addedCount: 0,
+        totalSnapshotCount: totalNow,
+        remainingSearches: remainingNow,
+        document: "Subtitle provider is not configured for this run. Proceed with the video alone.",
+        notice: "SANDBOX_NO_SUBTITLE_PROVIDER",
+      };
+    }
+    if (!keyword) {
+      return {
+        status: "failed",
+        keyword,
+        candidateCount: 0,
+        addedCount: 0,
+        totalSnapshotCount: totalNow,
+        remainingSearches: remainingNow,
+        document: "关键词不能为空，请传入片名（可加季号如 S01 或英文原名）。",
+        notice: "empty keyword",
+      };
+    }
+
+    const norm = this.normalizeSubtitleKeyword(keyword);
+    if (this.seenSubtitleKeywords.has(norm)) {
+      return {
+        status: "cached",
+        keyword,
+        candidateCount: 0,
+        addedCount: 0,
+        totalSnapshotCount: totalNow,
+        remainingSearches: remainingNow,
+        document: this.viewSubtitleSnapshot().document,
+        notice: `关键词「${keyword}」已搜过，未消耗补搜次数；请直接从现有字幕快照挑选，或改用带季号/原名的关键词。`,
+      };
+    }
+
+    if (this.subtitleSearchCount >= this.subtitleSearchBudget) {
+      return {
+        status: "budget_exhausted",
+        keyword,
+        candidateCount: 0,
+        addedCount: 0,
+        totalSnapshotCount: totalNow,
+        remainingSearches: 0,
+        document: this.viewSubtitleSnapshot().document,
+        notice: `本轮字幕补搜预算已用完（上限 ${this.subtitleSearchBudget} 次）；请从现有字幕快照挑选或直接交付视频（字幕为软目标）。`,
+      };
+    }
+
+    this.subtitleSearchCount += 1;
+    const remainingAfter = Math.max(0, this.subtitleSearchBudget - this.subtitleSearchCount);
+
+    let res: { candidates: AssrtCandidate[]; rateLimited: boolean };
+    try {
+      res = await this.runAssrtSearch(this.subtitleProvider, keyword);
+    } catch {
+      return {
+        status: "failed",
+        keyword,
+        candidateCount: 0,
+        addedCount: 0,
+        totalSnapshotCount: this.subtitleSnapshot?.length ?? 0,
+        remainingSearches: remainingAfter,
+        document: "assrt.net 字幕搜索请求失败；字幕为软目标，请直接交付视频或从已有候选挑选。",
+        notice: "assrt search error",
+      };
+    }
+
+    if (res.rateLimited) {
+      return {
+        status: "rate_limited",
+        keyword,
+        candidateCount: 0,
+        addedCount: 0,
+        totalSnapshotCount: this.subtitleSnapshot?.length ?? 0,
+        remainingSearches: remainingAfter,
+        document: "assrt.net 当前触发频率限制，本次未能返回候选；字幕为软目标，不建议继续盲搜，请从已有候选挑选或直接交付视频。",
+        notice: "assrt rate limited",
+      };
+    }
+
+    this.seenSubtitleKeywords.add(norm);
+    const merged = this.mergeSubtitleCandidates(res.candidates);
+    if (res.candidates.length === 0) {
+      return {
+        status: "succeeded",
+        keyword,
+        candidateCount: 0,
+        addedCount: 0,
+        totalSnapshotCount: merged.totalCount,
+        remainingSearches: remainingAfter,
+        document: `assrt.net 关键词「${keyword}」返回 0 条候选（剩余补搜次数: ${remainingAfter}/${this.subtitleSearchBudget}）。可改试英文原名/季号（如 S01），或直接交付视频。`,
+      };
+    }
+
+    let document = `📋 Subtitle search 「${keyword}」 (${res.candidates.length} candidates, +${merged.addedCount} new, snapshot total ${merged.totalCount}; 剩余补搜次数: ${remainingAfter}/${this.subtitleSearchBudget}):\n\n`;
+    document += this.renderSubtitleCandidateLines(res.candidates);
+    return {
+      status: "succeeded",
+      keyword,
+      candidateCount: res.candidates.length,
+      addedCount: merged.addedCount,
+      totalSnapshotCount: merged.totalCount,
+      remainingSearches: remainingAfter,
+      document,
+    };
   }
 
   /** Download a chosen assrt subtitle package (single files OR whole-package `.zip`)
@@ -3246,6 +3488,7 @@ export class TaskSandbox {
    *  staging pollution or file renaming. */
   async transferSubtitle(input: {
     candidateId: number;
+    season?: number;
   }): Promise<{
     status: "succeeded" | "failed";
     landedCount: number;
@@ -3268,8 +3511,11 @@ export class TaskSandbox {
       );
     }
     let files: AssrtSubtitleFile[];
+    let rateLimited = false;
     try {
-      files = await this.subtitleProvider.detail(input.candidateId);
+      const detailRes = await this.runAssrtDetail(this.subtitleProvider, input.candidateId);
+      files = detailRes.files;
+      rateLimited = detailRes.rateLimited;
     } catch {
       return {
         status: "failed",
@@ -3279,6 +3525,17 @@ export class TaskSandbox {
         landedFilenames: [],
         episodes: [],
         error: "无法获取 assrt 字幕详情，请换一个候选或直接交付视频（字幕为软目标）。",
+      };
+    }
+    if (rateLimited) {
+      return {
+        status: "failed",
+        landedCount: 0,
+        deduplicatedCount: 0,
+        skippedCount: 0,
+        landedFilenames: [],
+        episodes: [],
+        error: "assrt.net 当前触发频率限制，字幕详情暂不可用，请直接交付视频或稍后重试（字幕为软目标）。",
       };
     }
     if (files.length === 0) {
@@ -3292,12 +3549,17 @@ export class TaskSandbox {
         error: "该字幕包详情为空，请换一个候选或直接交付视频（字幕为软目标）。",
       };
     }
+    const defaultSeasonNumber =
+      typeof input.season === "number" && Number.isInteger(input.season) && input.season >= 0
+        ? input.season
+        : undefined;
     try {
       const provider = this.subtitleProvider;
       const res = await this.localSubtitlePort.landAssrtFiles({
         candidateId: input.candidateId,
         files,
         refreshFiles: () => provider.detail(input.candidateId),
+        ...(defaultSeasonNumber === undefined ? {} : { defaultSeasonNumber }),
       });
       return {
         status: res.status,

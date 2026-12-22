@@ -318,16 +318,31 @@ export function buildSandboxToolSet(
   if (options.subtitle && !recover) {
     tools["viewSubtitleSnapshot"] = {
       description:
-        "View the system's pre-warmed assrt.net subtitle snapshot (活期文档). Read-only, free, repeatable. The system already searched assrt for this title's bare name; this returns the candidate subtitle packages (id + title + language tag, plus community evidence when available: ★vote score / 字幕组 / upload time). THIS TOOL APPEARING IN YOUR TOOLSET means this run needs external Chinese subtitles — read it and pick a package whose language covers your need (简/繁/双语), weighing higher ★ and a known 字幕组 as community-validated quality, then transferSubtitle to land its files.",
+        "View the system's pre-warmed (and any searchSubtitles-merged) assrt.net subtitle snapshot (活期文档). Read-only, free, repeatable. Returns the candidate subtitle packages (id + title + language tag, plus community evidence when available: ★vote score / 字幕组 / upload time). THIS TOOL APPEARING IN YOUR TOOLSET means this run can supplement external Chinese subtitles — read it first; if candidates are all spinoffs/wrong works or missing needed seasons, use searchSubtitles with a season qualifier (e.g. '片名 S01') or original/English title, then transferSubtitle to land the chosen package(s).",
       inputSchema: z.object({}),
       execute: () => Promise.resolve(sandbox.viewSubtitleSnapshot()),
     };
+    tools["searchSubtitles"] = {
+      description:
+        "Targeted assrt.net subtitle search when viewSubtitleSnapshot() returned 0 results, was flooded by spinoffs/sequels, or lacks packages for specific seasons in a multi-season run. Pass a focused keyword with a season qualifier or original title (e.g. '行尸走肉 S01' or 'The Walking Dead S04'). Newly found candidates are automatically merged into the subtitle snapshot so transferSubtitle accepts their candidateId. Budget-capped and rate-limit-paced (~10s/call by the provider); soft-fail only — never block video coverage.",
+      inputSchema: z.object({ keyword: z.string().min(1) }),
+      execute: (args: { keyword: string }) =>
+        asEvidence(() => sandbox.searchSubtitles({ keyword: args.keyword })),
+    };
     tools["transferSubtitle"] = {
       description:
-        "Download a chosen assrt subtitle package (single files OR whole-package .zip) directly into the server's local persistent subtitle volume, auto-normalized to UTF-8 and auto-matched to this title/episodes for Virtual Emby playback. Works identically across all 6 cloud drives with ZERO cloud API calls and ZERO staging files — no renaming or moving needed. Pass candidateId from viewSubtitleSnapshot. Returns { status, landedCount, episodes, landedFilenames }. Subtitle miss/empty/unsupported rar is a SOFT fail — never blocks video coverage.",
-      inputSchema: z.object({ candidateId: z.number().int().positive() }),
-      execute: (args: { candidateId: number }) =>
-        asEvidence(() => sandbox.transferSubtitle({ candidateId: args.candidateId })),
+        "Download a chosen assrt subtitle package (single files OR whole-package .zip) directly into the server's local persistent subtitle volume, auto-normalized to UTF-8 and auto-matched to this title/episodes for Virtual Emby playback. Works identically across all 6 cloud drives with ZERO cloud API calls and ZERO staging files — no renaming or moving needed. Pass candidateId from viewSubtitleSnapshot or searchSubtitles. For a multi-season TV run, pass optional season (e.g. 4) when transferring a single-season pack whose filenames omit the season prefix (e.g. E01.ass). Returns { status, landedCount, episodes, landedFilenames }. Subtitle miss/empty/unsupported rar/rate-limit is a SOFT fail — never blocks video coverage.",
+      inputSchema: z.object({
+        candidateId: z.number().int().positive(),
+        season: z.number().int().min(0).optional(),
+      }),
+      execute: (args: { candidateId: number; season?: number }) =>
+        asEvidence(() =>
+          sandbox.transferSubtitle({
+            candidateId: args.candidateId,
+            ...(args.season === undefined ? {} : { season: args.season }),
+          }),
+        ),
     };
   }
   const toolSet = tools as ToolSet;

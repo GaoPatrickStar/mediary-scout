@@ -44,8 +44,14 @@ export async function GET(request: NextRequest) {
   }
 
   const provider = new AssrtSubtitleProvider({ token });
-  const candidates = await provider.search(keyword);
-  return NextResponse.json({ candidates }, { headers: SUBTITLE_NO_STORE });
+  const searchRes = await provider.searchWithMeta(keyword);
+  if (searchRes.rateLimited) {
+    return NextResponse.json(
+      { error: "伪射手（assrt.net）当前请求过于频繁，已触发频率限制，请等待约 10 秒后再试。" },
+      { status: 429, headers: SUBTITLE_NO_STORE },
+    );
+  }
+  return NextResponse.json({ candidates: searchRes.candidates }, { headers: SUBTITLE_NO_STORE });
 }
 
 export async function POST(request: NextRequest) {
@@ -116,7 +122,14 @@ export async function POST(request: NextRequest) {
   let result: Awaited<ReturnType<typeof ingestAssrtSubtitlePackage>>;
   try {
     const provider = new AssrtSubtitleProvider({ token });
-    const files = await provider.detail(candidateId);
+    const detailRes = await provider.detailWithMeta(candidateId);
+    if (detailRes.rateLimited) {
+      return NextResponse.json(
+        { ok: false, error: "伪射手（assrt.net）当前请求过于频繁，已触发频率限制，请等待约 10 秒后再试。" },
+        { status: 429, headers: SUBTITLE_NO_STORE },
+      );
+    }
+    const files = detailRes.files;
     if (files.length === 0) {
       return NextResponse.json(
         { ok: false, error: "该字幕包详情为空或暂时不可用，请换一个候选。" },

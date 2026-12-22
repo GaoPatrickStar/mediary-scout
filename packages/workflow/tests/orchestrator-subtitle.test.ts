@@ -131,4 +131,98 @@ describe("runAcquisitionV2 subtitle pre-warming gates (local persistent volume �
       await runWithGates({ originCountries: [], storageProvider: "pan115", assrtToken: "fake-token", withLocalPort: true }),
     ).toBe(0);
   });
+
+  it("pre-warms single-season TV with season qualifier first, falling back to bare title only when empty", async () => {
+    const queriedHit: string[] = [];
+    await runAcquisitionV2({
+      provider: emptyProvider(),
+      executor: new FakeStorageExecutor({ directories: { staging: [], s4: [] } }),
+      model: stopModel(),
+      workflowRunId: "run-tv-s4-hit",
+      target: {
+        kind: "tv",
+        title: "行尸走肉",
+        aliases: ["The Walking Dead"],
+        seasons: [4],
+        missingEpisodes: ["S04E01"],
+        qualityPreference: "1080p",
+      },
+      stagingDirectoryId: "staging",
+      targetSeasonDirectoryIds: { 4: "s4" },
+      originCountries: ["US"],
+      storageProvider: "quark",
+      assrtToken: "fake-token",
+      localSubtitlePort: noopLocalSubtitlePort(),
+      assrtProvider: {
+        search: async (kw) => {
+          queriedHit.push(kw);
+          return [{ id: 604672, title: "行尸走肉 第四季", lang: "双语" }];
+        },
+        detail: async () => [],
+      },
+    });
+    expect(queriedHit).toEqual(["行尸走肉 S04"]);
+
+    const queriedFallback: string[] = [];
+    await runAcquisitionV2({
+      provider: emptyProvider(),
+      executor: new FakeStorageExecutor({ directories: { staging: [], s4: [] } }),
+      model: stopModel(),
+      workflowRunId: "run-tv-s4-fallback",
+      target: {
+        kind: "tv",
+        title: "行尸走肉",
+        aliases: [],
+        seasons: [4],
+        missingEpisodes: ["S04E01"],
+        qualityPreference: "1080p",
+      },
+      stagingDirectoryId: "staging",
+      targetSeasonDirectoryIds: { 4: "s4" },
+      originCountries: ["US"],
+      storageProvider: "quark",
+      assrtToken: "fake-token",
+      localSubtitlePort: noopLocalSubtitlePort(),
+      assrtProvider: {
+        search: async (kw) => {
+          queriedFallback.push(kw);
+          return kw === "行尸走肉" ? [{ id: 1, title: "行尸走肉", lang: "简" }] : [];
+        },
+        detail: async () => [],
+      },
+    });
+    expect(queriedFallback).toEqual(["行尸走肉 S04", "行尸走肉"]);
+  });
+
+  it("keeps bare-title pre-warm for multi-season TV runs so pre-search stays fast", async () => {
+    const queried: string[] = [];
+    await runAcquisitionV2({
+      provider: emptyProvider(),
+      executor: new FakeStorageExecutor({ directories: { staging: [], s1: [], s2: [] } }),
+      model: stopModel(),
+      workflowRunId: "run-tv-multi",
+      target: {
+        kind: "tv",
+        title: "行尸走肉",
+        aliases: [],
+        seasons: [1, 2],
+        missingEpisodes: ["S01E01", "S02E01"],
+        qualityPreference: "1080p",
+      },
+      stagingDirectoryId: "staging",
+      targetSeasonDirectoryIds: { 1: "s1", 2: "s2" },
+      originCountries: ["US"],
+      storageProvider: "quark",
+      assrtToken: "fake-token",
+      localSubtitlePort: noopLocalSubtitlePort(),
+      assrtProvider: {
+        search: async (kw) => {
+          queried.push(kw);
+          return [];
+        },
+        detail: async () => [],
+      },
+    });
+    expect(queried).toEqual(["行尸走肉"]);
+  });
 });

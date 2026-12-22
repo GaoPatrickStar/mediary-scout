@@ -87,6 +87,10 @@ export function interpretTool(toolName: string, args: Record<string, unknown> = 
     // honest either way; the ticker text is what the user actually reads.
     case "viewSubtitleSnapshot":
       return { activity: "正在浏览字幕候选…", phase: "pick" };
+    case "searchSubtitles": {
+      const keyword = String(args.keyword ?? "").trim();
+      return { activity: keyword ? `正在搜索字幕:${keyword}` : "正在搜索字幕…", phase: "pick" };
+    }
     case "transferSubtitle":
       return { activity: "正在下载字幕到本地…", phase: "organize" };
     case "rejectCurrentSource":

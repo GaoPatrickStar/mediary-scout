@@ -470,7 +470,15 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
       ? {}
       : { presearchRetryDelayMs: request.presearchRetryDelayMs }),
     ...(request.searchProfile === undefined ? {} : { searchProfile: request.searchProfile }),
-    ...(request.localSubtitlePort ? { localSubtitlePort: request.localSubtitlePort } : {}),
+    ...(request.localSubtitlePort
+      ? {
+          localSubtitlePort: request.localSubtitlePort,
+          subtitleSearchBudget:
+            request.target.kind === "tv"
+              ? Math.min(Math.max(4, request.target.seasons.length + 2), 15)
+              : 4,
+        }
+      : {}),
     ...(memoryBinding ? { memory: memoryBinding } : {}),
     ...(protectExisting ? { protectExistingFiles: true } : {}),
     ...(request.stagingRecovery ? { stagingListDepth: JANITOR_LIST_DEPTH } : {}),
@@ -699,8 +707,15 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   if (subtitleActive) {
     const subtitleProvider: AssrtProviderPort =
       request.assrtProvider ?? new AssrtSubtitleProvider({ token: request.assrtToken! });
+    const subtitlePrimeKeywords =
+      request.target.kind === "tv" && request.target.seasons.length === 1
+        ? [
+            `${request.target.title} S${String(request.target.seasons[0]!).padStart(2, "0")}`,
+            request.target.title,
+          ]
+        : [request.target.title];
     try {
-      await sandbox.primeSubtitleSnapshot(request.target.title, subtitleProvider);
+      await sandbox.primeSubtitleSnapshot(subtitlePrimeKeywords, subtitleProvider);
       // Feed the prompt pointer line (the 活期文档 twin of prefetchedCandidateCount).
       subtitleCandidateCount = sandbox.viewSubtitleSnapshot().candidateCount;
     } catch {

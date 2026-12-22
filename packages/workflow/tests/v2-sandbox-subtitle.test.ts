@@ -135,18 +135,117 @@ describe("TaskSandbox — local persistent-volume subtitle flow", () => {
     expect(bad.error).toContain("zip corrupt");
   });
 
-  it("registers viewSubtitleSnapshot + transferSubtitle and omits obsolete renameSubtitle", () => {
+  it("registers viewSubtitleSnapshot + searchSubtitles + transferSubtitle and omits obsolete renameSubtitle", () => {
     const sandbox = new TaskSandbox({
       provider: new FakeResourceProviderV2({ results: {} }),
     });
     const toolsWithSub = buildSandboxToolSet(sandbox, { subtitle: true });
     expect("viewSubtitleSnapshot" in toolsWithSub).toBe(true);
+    expect("searchSubtitles" in toolsWithSub).toBe(true);
     expect("transferSubtitle" in toolsWithSub).toBe(true);
     expect("renameSubtitle" in toolsWithSub).toBe(false);
 
     const toolsWithoutSub = buildSandboxToolSet(sandbox, { subtitle: false });
     expect("viewSubtitleSnapshot" in toolsWithoutSub).toBe(false);
+    expect("searchSubtitles" in toolsWithoutSub).toBe(false);
     expect("transferSubtitle" in toolsWithoutSub).toBe(false);
     expect("renameSubtitle" in toolsWithoutSub).toBe(false);
+  });
+
+  it("searchSubtitles merges targeted season results into snapshot, dedups keywords, enforces budget, and passes season to transferSubtitle", async () => {
+    const receivedDefaultSeasons: Array<number | undefined> = [];
+    const { port } = makeLocalPort(async (input) => {
+      receivedDefaultSeasons.push((input as { defaultSeasonNumber?: number }).defaultSeasonNumber);
+      return {
+        status: "succeeded",
+        landedCount: input.files.length,
+        deduplicatedCount: 0,
+        skippedCount: 0,
+        landedFilenames: input.files.map((f) => f.filename),
+        episodes: ["S04E01"],
+        savedSubtitles: [],
+      };
+    });
+    const byKeyword: Record<string, AssrtCandidate[]> = {
+      "行尸走肉": [
+        { id: 9001, title: "行尸走肉：死亡之城 第三季 · Dead.City.S03", lang: "双语" },
+      ],
+      "行尸走肉 S04": [
+        { id: 604672, title: "行尸走肉 第四季 · The.Walking.Dead.S04", lang: "英 简 双语" },
+        { id: 9001, title: "行尸走肉：死亡之城 第三季 · Dead.City.S03", lang: "双语" },
+      ],
+      "行尸走肉 S07": [
+        { id: 644549, title: "行尸走肉 第七季 · The.Walking.Dead.S07", lang: "英 简 双语" },
+      ],
+    };
+    const searchSpy = vi.fn(async (kw: string) => ({
+      candidates: byKeyword[kw] ?? [],
+      rateLimited: false,
+    }));
+    const assrt: AssrtProviderPort = {
+      search: async (kw) => (await searchSpy(kw)).candidates,
+      searchWithMeta: searchSpy,
+      detail: async (id) =>
+        id === 604672 ? [{ filename: "E01.srt", url: "https://assrt.test/604672-1.srt" }] : [],
+    };
+    const sandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2({ results: {} }),
+      localSubtitlePort: port,
+      subtitleSearchBudget: 2,
+    });
+
+    await sandbox.primeSubtitleSnapshot("行尸走肉", assrt);
+    expect(sandbox.viewSubtitleSnapshot().candidateCount).toBe(1);
+
+    // Repeating already-primed bare title hits dedup and does NOT consume budget.
+    const dup = await sandbox.searchSubtitles({ keyword: "行尸走肉" });
+    expect(dup.status).toBe("cached");
+    expect(dup.remainingSearches).toBe(2);
+
+    // Targeted season search merges new candidates and unlocks transferSubtitle for them.
+    const s4 = await sandbox.searchSubtitles({ keyword: "行尸走肉 S04" });
+    expect(s4.status).toBe("succeeded");
+    expect(s4.addedCount).toBe(1);
+    expect(s4.totalSnapshotCount).toBe(2);
+    expect(s4.remainingSearches).toBe(1);
+
+    const landed = await sandbox.transferSubtitle({ candidateId: 604672, season: 4 });
+    expect(landed.status).toBe("succeeded");
+    expect(receivedDefaultSeasons).toEqual([4]);
+
+    // Second search uses remaining budget; third search returns budget_exhausted without calling provider.
+    const s7 = await sandbox.searchSubtitles({ keyword: "行尸走肉 S07" });
+    expect(s7.status).toBe("succeeded");
+    expect(s7.remainingSearches).toBe(0);
+
+    const exhausted = await sandbox.searchSubtitles({ keyword: "行尸走肉 S11" });
+    expect(exhausted.status).toBe("budget_exhausted");
+    expect(searchSpy).toHaveBeenCalledTimes(3); // prime + S04 + S07
+  });
+
+  it("surfaces rate_limited cleanly from searchSubtitles and transferSubtitle", async () => {
+    const { port } = makeLocalPort();
+    const assrt: AssrtProviderPort = {
+      search: async () => [],
+      searchWithMeta: async (kw) =>
+        kw === "Show"
+          ? { candidates: [{ id: 10, title: "Show S01", lang: "简" }], rateLimited: false }
+          : { candidates: [], rateLimited: true },
+      detail: async () => [],
+      detailWithMeta: async () => ({ files: [], rateLimited: true }),
+    };
+    const sandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2({ results: {} }),
+      localSubtitlePort: port,
+    });
+    await sandbox.primeSubtitleSnapshot("Show", assrt);
+
+    const rlSearch = await sandbox.searchSubtitles({ keyword: "Show S02" });
+    expect(rlSearch.status).toBe("rate_limited");
+    expect(rlSearch.document).toContain("频率限制");
+
+    const rlDetail = await sandbox.transferSubtitle({ candidateId: 10 });
+    expect(rlDetail.status).toBe("failed");
+    expect(rlDetail.error).toContain("频率限制");
   });
 });

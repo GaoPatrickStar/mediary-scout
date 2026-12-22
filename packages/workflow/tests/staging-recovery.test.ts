@@ -23,6 +23,7 @@ const FORBIDDEN = [
   "transferCandidate",
   "transferUntilLanded",
   "viewSubtitleSnapshot",
+  "searchSubtitles",
   "transferSubtitle",
   "writeMemory",
 ];

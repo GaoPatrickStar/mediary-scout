@@ -120,6 +120,13 @@ describe("interpretTool — subtitle tools (mirror contract with buildSandboxToo
     expect(interpretTool("viewSubtitleSnapshot", {})).toEqual({ activity: "正在浏览字幕候选…", phase: "pick" });
   });
 
+  it("searchSubtitles → 搜索字幕:<keyword> (pick band)", () => {
+    expect(interpretTool("searchSubtitles", { keyword: "行尸走肉 S04" })).toEqual({
+      activity: "正在搜索字幕:行尸走肉 S04",
+      phase: "pick",
+    });
+  });
+
   it("transferSubtitle → 下载字幕到本地 (organize band — post-video side work)", () => {
     expect(interpretTool("transferSubtitle", { candidateId: 713570 })).toEqual({ activity: "正在下载字幕到本地…", phase: "organize" });
   });
