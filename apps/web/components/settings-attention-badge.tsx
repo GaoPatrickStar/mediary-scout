@@ -45,7 +45,13 @@ export function SettingsAttentionBadge({
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const epochAtStart = epochRef.current;
+    const scheduleNext = () => {
+      if (!alive || epochRef.current !== epochAtStart || document.visibilityState === "hidden") return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => void poll(), 60_000);
+    };
     const poll = async () => {
+      if (!alive || epochRef.current !== epochAtStart || document.visibilityState === "hidden") return;
       const controller = new AbortController();
       const abortTimer = setTimeout(() => controller.abort(), 10000);
       try {
@@ -70,15 +76,25 @@ export function SettingsAttentionBadge({
       } finally {
         clearTimeout(abortTimer);
         // Self-schedule so slow/hung requests never stall the loop forever.
-        if (alive && epochRef.current === epochAtStart) {
-          timer = setTimeout(() => void poll(), 8000);
-        }
+        scheduleNext();
       }
     };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      } else {
+        void poll();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     void poll();
     return () => {
       alive = false;
       if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [storageId, visible]);
 

@@ -77,7 +77,7 @@ export function AppSidebar({
             >
               <Activity size={16} aria-hidden />
               活动
-              <ActivityNavBadge storageId={activeStorageId} />
+              <ActivityNavBadge storageId={activeStorageId} visibleWhen="mobile" />
             </Link>
           </li>
           <li className="nav-settings-item">
@@ -105,7 +105,7 @@ export function AppSidebar({
         >
           <Activity size={16} aria-hidden />
           活动
-          <ActivityNavBadge storageId={activeStorageId} />
+          <ActivityNavBadge storageId={activeStorageId} visibleWhen="desktop" />
         </Link>
         <Link className="health-card" href={globalNavHref("/settings", activeStorageId)} style={{ textDecoration: "none", color: "inherit" }}>
           <span className="health-icon">

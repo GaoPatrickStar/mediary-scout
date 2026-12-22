@@ -2,6 +2,7 @@
  *  single timestamp drives both the 通知 nav unread badge and the per-card NEW
  *  marks; opening the 通知 page advances it, clearing both. */
 export const LAST_SEEN_KEY = "mt_notifications_last_seen";
+export const NOTIFICATIONS_SEEN_EVENT = "mt:notifications-seen";
 
 export function getLastSeen(): string {
   try {
@@ -16,5 +17,12 @@ export function setLastSeen(value: string): void {
     localStorage.setItem(LAST_SEEN_KEY, value);
   } catch {
     // storage unavailable (private mode) — degrade silently
+  }
+  if (typeof window !== "undefined") {
+    try {
+      window.dispatchEvent(new CustomEvent(NOTIFICATIONS_SEEN_EVENT, { detail: value }));
+    } catch {
+      // ignore
+    }
   }
 }

@@ -369,7 +369,7 @@ function ChipGroup({ label, codes, variant }: { label: string; codes: string[]; 
  */
 function RoutineCard({ items, time }: { items: NotificationEvent[]; time: string }) {
   return (
-    <article className="feed-card routine-card">
+    <article className="feed-card routine-card" data-created-at={time}>
       <div className="feed-card-head">
         <span className="feed-icon tone-muted">
           <CalendarClock size={15} aria-hidden />

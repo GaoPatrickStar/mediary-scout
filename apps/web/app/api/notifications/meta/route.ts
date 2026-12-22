@@ -21,12 +21,17 @@ export async function GET(request: NextRequest) {
     request.nextUrl.searchParams.get("w") ?? undefined,
   );
   // Mirror the 通知 page's 7-day window so the unread badge can't count items the
-  // page won't show (otherwise the badge would be unclearable).
+  // page won't show (otherwise the badge would be unclearable). Exclude quiet
+  // routine `already_current` patrol pings so unchanged sweeps never raise an
+  // unread alert badge.
   const notifications = await repository.listNotifications({
     limit: 50,
     accountId,
     connectedStorageId,
     since: notificationWindowSince(),
   });
-  return NextResponse.json({ createdAts: notifications.map((notification) => notification.createdAt) });
+  const createdAts = notifications
+    .filter((notification) => notification.kind !== "already_current")
+    .map((notification) => notification.createdAt);
+  return NextResponse.json({ createdAts });
 }

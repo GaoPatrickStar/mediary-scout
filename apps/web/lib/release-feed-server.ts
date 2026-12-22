@@ -32,7 +32,7 @@ export interface DesktopRelease {
 
 let cache: { at: number; ttl: number; feed: ReleaseEntry[] } | null = null;
 let desktopCache: { at: number; ttl: number; release: DesktopRelease | null } | null = null;
-const relationCache = new Map<string, { at: number; relation: CommitRelation | null }>();
+const relationCache = new Map<string, { at: number; ttl: number; relation: CommitRelation | null }>();
 /** The fetch under way, shared by every caller that arrives meanwhile: the settings badge
  *  polls every 8 s per open tab, and a cold feed is up to 11 GitHub requests. */
 let feedInFlight: Promise<ReleaseEntry[]> | null = null;
@@ -63,7 +63,7 @@ export async function fetchCommitRelation(
 ): Promise<CommitRelation | null> {
   const key = `${base}...${head}`;
   const hit = relationCache.get(key);
-  if (hit && Date.now() - hit.at < (hit.relation ? OK_TTL_MS : FAIL_TTL_MS)) return hit.relation;
+  if (hit && Date.now() - hit.at < hit.ttl) return hit.relation;
   const running = relationInFlight.get(key);
   if (running) return running;
   const started = generation;
@@ -76,14 +76,27 @@ export async function fetchCommitRelation(
 
 async function loadCommitRelation(key: string, fetchImpl: typeof fetch, started: number): Promise<CommitRelation | null> {
   let relation: CommitRelation | null = null;
+  let ttl = FAIL_TTL_MS;
   try {
-    const raw = await getText(fetchImpl, `https://api.github.com/repos/${REPO}/compare/${key}`);
-    const status = raw ? (JSON.parse(raw) as { status?: unknown }).status : null;
-    relation = typeof status === "string" && RELATIONS.has(status as CommitRelation) ? (status as CommitRelation) : null;
+    const response = await fetchImpl(`https://api.github.com/repos/${REPO}/compare/${key}`, {
+      headers: { "user-agent": "mediary-scout-update-check", accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(5000),
+      cache: "no-store",
+    });
+    if (response.ok) {
+      const raw = await response.text();
+      const status = raw ? (JSON.parse(raw) as { status?: unknown }).status : null;
+      relation = typeof status === "string" && RELATIONS.has(status as CommitRelation) ? (status as CommitRelation) : null;
+      if (relation) ttl = OK_TTL_MS;
+    } else if (response.status === 404) {
+      // Fork / local commit absent from upstream repo: cache definitively for 1h so
+      // badge polls do not stall on GitHub API every 5 minutes.
+      ttl = OK_TTL_MS;
+    }
   } catch {
     relation = null;
   }
-  if (started === generation) relationCache.set(key, { at: Date.now(), relation });
+  if (started === generation) relationCache.set(key, { at: Date.now(), ttl, relation });
   return relation;
 }
 

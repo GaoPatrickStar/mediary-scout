@@ -15,18 +15,21 @@ export function NotificationsSeenMarker() {
   useEffect(() => {
     const previous = getLastSeen();
     let tries = 0;
+    let timer: number | undefined;
+    let cancelled = false;
 
     const mark = () => {
+      if (cancelled) return;
       const cards = Array.from(document.querySelectorAll<HTMLElement>("[data-created-at]"));
       if (cards.length === 0 && tries < 20) {
         tries += 1;
-        window.setTimeout(mark, 150);
+        timer = window.setTimeout(mark, 150);
         return;
       }
       let newest = previous;
       for (const card of cards) {
         const createdAt = card.dataset.createdAt ?? "";
-        if (createdAt && createdAt > previous) {
+        if (createdAt && createdAt > previous && !card.classList.contains("routine-card")) {
           card.classList.add("is-new");
         }
         if (createdAt > newest) {
@@ -35,10 +38,16 @@ export function NotificationsSeenMarker() {
       }
       if (newest && newest !== previous) {
         setLastSeen(newest);
+      } else if (cards.length === 0 && !previous) {
+        setLastSeen(new Date().toISOString());
       }
     };
 
     mark();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
   }, []);
 
   return null;
