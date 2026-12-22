@@ -66,6 +66,15 @@ import {
   sendPushNotifications,
   extractLandedMediaEvents,
   refreshConfiguredMediaServers,
+  PATROL_RHYTHM_PROFILES_SETTING_KEY,
+  computeSeasonRhythmDecision,
+  markSeasonPatrolChecked,
+  parsePatrolRhythmProfiles,
+  pruneInactiveRhythmProfiles,
+  recordPatrolLandingObservation,
+  serializePatrolRhythmProfiles,
+  type PatrolRhythmProfileMap,
+  type ScheduledType3Outcome,
   createPostgresWorkflowRepositorySync,
   createSqliteWorkflowRepository,
   migrateLegacyCookieToDefaultAccount,
@@ -2611,6 +2620,147 @@ export async function runScheduledType3(options?: { force?: boolean }): Promise<
   return whileInFlight(() => runScheduledType3Now(options));
 }
 
+/** Evaluate per-season adaptive patrol rhythm before an interval sweep:
+ *  - Seasons in their initial 7–14d learning phase, seasons with aired missing episodes,
+ *    or Special Watch titles are always checked.
+ *  - Learned seasons outside their Beijing-time landing window (and with 0 missing) step
+ *    down to a 12-hour safety fallback check. */
+async function planAdaptivePatrolRhythm(
+  repository: WorkflowRepository,
+  specialWatchIds: ReadonlySet<string>,
+  nowMs: number,
+): Promise<{
+  profiles: PatrolRhythmProfileMap;
+  activeSeasonIds: Set<string>;
+  checkedSeasonIds: Set<string>;
+  skipSeasonIds: Set<string>;
+}> {
+  const raw = await repository.getSetting(PATROL_RHYTHM_PROFILES_SETTING_KEY);
+  const profiles = parsePatrolRhythmProfiles(raw);
+  const allStates = await repository.listAllTrackedSeasonStates();
+
+  const bySeason = new Map<
+    string,
+    { titleId: string; airedCodes: Set<string>; obtainedCodes: Set<string> }
+  >();
+  for (const state of allStates) {
+    if (state.season.status !== "active") continue;
+    let entry = bySeason.get(state.season.id);
+    if (!entry) {
+      entry = {
+        titleId: state.title.id,
+        airedCodes: new Set<string>(),
+        obtainedCodes: new Set<string>(),
+      };
+      bySeason.set(state.season.id, entry);
+    }
+    for (const ep of state.episodes) {
+      if (ep.airStatus === "aired") entry.airedCodes.add(ep.episodeCode);
+      if (ep.obtained) entry.obtainedCodes.add(ep.episodeCode);
+    }
+  }
+
+  const activeSeasonIds = new Set<string>(bySeason.keys());
+  const checkedSeasonIds = new Set<string>();
+  const skipSeasonIds = new Set<string>();
+
+  for (const [seasonId, info] of bySeason) {
+    let hasPendingMissing = false;
+    for (const code of info.airedCodes) {
+      if (!info.obtainedCodes.has(code)) {
+        hasPendingMissing = true;
+        break;
+      }
+    }
+    const decision = computeSeasonRhythmDecision(profiles[seasonId], {
+      nowMs,
+      hasPendingMissing,
+      isSpecialWatch: specialWatchIds.has(info.titleId),
+    });
+    if (decision.shouldCheck) {
+      checkedSeasonIds.add(seasonId);
+    } else {
+      skipSeasonIds.add(seasonId);
+    }
+  }
+
+  return { profiles, activeSeasonIds, checkedSeasonIds, skipSeasonIds };
+}
+
+/** Persist real landing observations captured during a sweep + update lastCheckedAt timestamps. */
+async function updateAdaptivePatrolRhythm(
+  repository: WorkflowRepository,
+  input: {
+    startedAt: string;
+    finishedAt: string;
+    outcomes: readonly ScheduledType3Outcome[];
+    checkedSeasonIds?: ReadonlySet<string>;
+    activeSeasonIds?: ReadonlySet<string>;
+  },
+): Promise<void> {
+  try {
+    const raw = await repository.getSetting(PATROL_RHYTHM_PROFILES_SETTING_KEY);
+    let profiles = parsePatrolRhythmProfiles(raw);
+    const finishedMs = Date.parse(input.finishedAt);
+
+    if (input.checkedSeasonIds) {
+      for (const seasonId of input.checkedSeasonIds) {
+        profiles = markSeasonPatrolChecked(profiles, seasonId, input.finishedAt);
+      }
+    }
+
+    const runIdToSeasonId = new Map<string, string>();
+    for (const outcome of input.outcomes) {
+      if (outcome.status === "ran") {
+        runIdToSeasonId.set(outcome.workflowRunId, outcome.trackedSeasonId);
+      }
+    }
+
+    if (runIdToSeasonId.size > 0) {
+      const recent = await repository.listRecentNotificationsWithAccount({
+        since: input.startedAt,
+        limit: 1_000,
+      });
+      for (const { notification } of recent) {
+        const newlyObtained = notification.report?.newlyObtained;
+        if (!newlyObtained || newlyObtained.length === 0) continue;
+        let seasonId = runIdToSeasonId.get(notification.workflowRunId);
+        if (!seasonId) {
+          for (const [runId, sid] of runIdToSeasonId) {
+            if (isRunOrItsSeasonRecord(notification.workflowRunId, runId)) {
+              seasonId = sid;
+              break;
+            }
+          }
+        }
+        if (!seasonId) continue;
+        const landedAt = notification.createdAt || input.finishedAt;
+        for (const epCode of newlyObtained) {
+          profiles = recordPatrolLandingObservation(profiles, {
+            trackedSeasonId: seasonId,
+            episodeCode: epCode,
+            landedAt,
+            nowMs: Number.isFinite(finishedMs) ? finishedMs : Date.now(),
+          });
+        }
+      }
+    }
+
+    if (input.activeSeasonIds && input.activeSeasonIds.size > 0) {
+      profiles = pruneInactiveRhythmProfiles(profiles, input.activeSeasonIds);
+    }
+
+    await repository.setSetting(
+      PATROL_RHYTHM_PROFILES_SETTING_KEY,
+      serializePatrolRhythmProfiles(profiles),
+    );
+  } catch (error) {
+    console.warn(
+      `[patrol-rhythm] failed to update rhythm profiles: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 async function runScheduledType3Now(options?: { force?: boolean }): Promise<ScheduledType3Result> {
   const repository = getWorkflowRepository();
   let claimedNow: string[] = [];
@@ -2682,6 +2832,10 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
     const parents = await getWorkerStorageParents(accountId);
     const specialWatchIds = await getAllSpecialWatchTitleIds(repository);
+    const isIntervalPatrol = intervalMinutes > 0 && !options?.force;
+    const rhythmPlan = isIntervalPatrol
+      ? await planAdaptivePatrolRhythm(repository, specialWatchIds, Date.now())
+      : null;
     result = await runScheduledType3Monitoring({
       repository,
       resourceProvider: await getWorkerResourceProvider(),
@@ -2705,6 +2859,8 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
         return allowed;
       },
       ...(specialWatchIds.size > 0 ? { priorityTitleIds: specialWatchIds } : {}),
+      ...(rhythmPlan && rhythmPlan.skipSeasonIds.size > 0 ? { skipSeasonIds: rhythmPlan.skipSeasonIds } : {}),
+      ...(isIntervalPatrol ? { skipNoopReservation: true } : {}),
       ...(sync ? { syncSeasonMetadata: sync } : {}),
     });
     // Release this call's slots (as on a failure) and do not stamp a completed sweep,
@@ -2716,7 +2872,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
           JSON.stringify({ date: claimDate, slots: priorClaims }),
         );
       }
-      await pushNotificationsSince(repository, startedAt, { sweep: true });
+      await pushNotificationsSince(repository, startedAt, { sweep: !isIntervalPatrol });
       return { skipped: "update_in_progress" as const, outcomes: result };
     };
     if (heldBack) return await stopForUpdate();
@@ -2736,8 +2892,17 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     // The janitor stopped for an update, or the hold started after both had passed their
     // checks: either way the new version should run today's sweep, so do not mark it done.
     if (heldBack || !mayStartRun()) return await stopForUpdate();
-    await repository.setSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY, new Date().toISOString());
-    await pushNotificationsSince(repository, startedAt, { sweep: true });
+    const finishedAt = new Date().toISOString();
+    await updateAdaptivePatrolRhythm(repository, {
+      startedAt,
+      finishedAt,
+      outcomes: result,
+      ...(rhythmPlan
+        ? { checkedSeasonIds: rhythmPlan.checkedSeasonIds, activeSeasonIds: rhythmPlan.activeSeasonIds }
+        : {}),
+    });
+    await repository.setSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY, finishedAt);
+    await pushNotificationsSince(repository, startedAt, { sweep: !isIntervalPatrol });
     return { outcomes: result };
   } catch (error) {
     // The sweep failed before completing — release THIS call's claims (keep the
@@ -2886,7 +3051,12 @@ async function runSpecialWatchType3Now(options?: { force?: boolean }): Promise<S
     }
 
     if (result.length > 0) {
-      await pushNotificationsSince(repository, startedAt, { sweep: true });
+      await updateAdaptivePatrolRhythm(repository, {
+        startedAt,
+        finishedAt: new Date(finishedMs).toISOString(),
+        outcomes: result,
+      });
+      await pushNotificationsSince(repository, startedAt, { sweep: Boolean(options?.force) });
     }
     return { outcomes: result };
   } catch (error) {
