@@ -3212,6 +3212,7 @@ export function createPlaybackExecutorForStorage(storage: ConnectedStorage): Sto
   return createExecutorForBrand({
     provider: storage.provider,
     cookie,
+    storageId: storage.id,
     ...(credential !== null ? { credential } : {}),
     scopeCids,
     env: { ...process.env, MEDIA_TRACK_115_MIN_DELAY_MS: "1" },
@@ -3233,6 +3234,7 @@ export function createScanExecutorForStorage(storage: ConnectedStorage): Storage
   return createExecutorForBrand({
     provider: storage.provider,
     cookie,
+    storageId: storage.id,
     ...(credential !== null ? { credential } : {}),
     scopeCids,
     env: {
@@ -3715,6 +3717,7 @@ async function getWorkerStorageExecutor(
       if (isRegisteredStorageProvider(creds.provider) && getStorageBrand(creds.provider).authKind === "token") {
         return createExecutorForBrand({
           provider: creds.provider,
+          storageId: creds.id,
           credential: creds.credential ?? {},
           scopeCids,
           env: process.env,
@@ -3723,6 +3726,7 @@ async function getWorkerStorageExecutor(
       }
       return createExecutorForBrand({
         provider: creds.provider,
+        storageId: creds.id,
         cookie: creds.cookie,
         scopeCids,
         env: process.env,
@@ -4241,6 +4245,7 @@ export async function resolveCachedDriveSpace(
         getStorageBrand(drive.provider).authKind === "token"
           ? createExecutorForBrand({
               provider: drive.provider,
+              storageId: drive.id,
               credential: credential ?? {},
               scopeCids,
               env: process.env,
@@ -4248,6 +4253,7 @@ export async function resolveCachedDriveSpace(
             })
           : createExecutorForBrand({
               provider: drive.provider,
+              storageId: drive.id,
               cookie,
               scopeCids,
               env: process.env,

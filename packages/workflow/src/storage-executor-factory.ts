@@ -23,6 +23,8 @@ import { TianyiStorageExecutor } from "./tianyi-storage-executor.js";
 
 export function createExecutorForBrand(input: {
   provider: string;
+  /** 巡影存储 id，透传给夸克客户端做 SmartStrm 存储名映射。 */
+  storageId?: string;
   /** Cookie credential for cookie-auth brands (115/夸克). Optional now that 光鸭
    *  authenticates with a token blob instead — pass `credential` for those. */
   cookie?: string;
@@ -48,7 +50,10 @@ export function createExecutorForBrand(input: {
   }
   if (input.provider === "quark") {
     return new QuarkStorageExecutor({
-      client: new QuarkCookieClient({ cookie: input.cookie ?? "" }),
+      client: new QuarkCookieClient({
+        cookie: input.cookie ?? "",
+        ...(input.storageId ? { storageId: input.storageId } : {}),
+      }),
       writeScopeDirectoryIds: input.scopeCids,
     });
   }

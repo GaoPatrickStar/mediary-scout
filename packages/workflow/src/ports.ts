@@ -164,5 +164,8 @@ export interface StorageExecutor {
     fileId: string;
     userAgent?: string;
     signal?: AbortSignal;
+    /** Distinguishes video playback (eligible for transcode/302 gateway) from
+     *  auxiliary assets like external subtitles that must use direct file download. */
+    purpose?: "video" | "subtitle";
   }): Promise<DriveDownloadLink>;
 }

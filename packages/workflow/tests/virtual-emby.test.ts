@@ -896,6 +896,137 @@ describe("Virtual Emby Server", () => {
     expect(statusOf(remote115GoneQuarkStillPresent)).toBe(403);
   });
 
+  it("treats Quark as a direct-redirect provider when MEDIA_TRACK_QUARK_GATEWAY is configured (while still blocking remote fallback)", async () => {
+    const origGw = process.env.MEDIA_TRACK_QUARK_GATEWAY;
+    process.env.MEDIA_TRACK_QUARK_GATEWAY = "http://smartstrm:8024";
+    try {
+      const repo = new InMemoryWorkflowRepository();
+      const { ownerToken } = await seedCatalog(repo);
+      await repo.upsertConnectedStorage({
+        id: "cs_quark_gw",
+        accountId: DEFAULT_ACCOUNT_ID,
+        provider: "quark",
+        providerUid: "qk_gw",
+        label: "夸克",
+        payload: { cookie: "k=v" },
+        rootCid: "r",
+        moviesCid: "m",
+        tvCid: "t",
+        animeCid: "a",
+        createdAt: "2026-12-21T00:00:00.000Z",
+      });
+      await repo.saveWorkflowRunSnapshot({
+        accountId: DEFAULT_ACCOUNT_ID,
+        connectedStorageId: "cs_quark_gw",
+        title: {
+          id: "tmdb_movie_999",
+          tmdbId: 999,
+          type: "movie",
+          title: "夸克直链测试片",
+          originalTitle: "Quark Direct",
+          aliases: [],
+          year: 2026,
+        },
+        season: {
+          id: "tmdb_movie_999_movie",
+          mediaTitleId: "tmdb_movie_999",
+          seasonNumber: 1,
+          status: "completed",
+          qualityPreference: "4K",
+          storageDirectoryId: "dir_q",
+          totalEpisodes: 1,
+          latestAiredEpisode: 1,
+          latestAiredSource: "metadata",
+        },
+        workflowRun: {
+          id: "run_q_gw",
+          kind: "movie_init",
+          status: "succeeded",
+          trackedSeasonId: "tmdb_movie_999_movie",
+          startedAt: "2026-12-21T00:00:00.000Z",
+          finishedAt: "2026-12-21T00:01:00.000Z",
+          auditEvents: [],
+        },
+        episodes: [
+          {
+            trackedSeasonId: "tmdb_movie_999_movie",
+            episodeCode: "S01E01",
+            airDate: null,
+            title: "Movie",
+            airStatus: "aired",
+            obtained: true,
+            metadataStatus: "confirmed",
+            verifiedFileIds: ["q_fid_999"],
+          },
+        ],
+        resourceSnapshots: [],
+        decisions: [],
+        transferAttempts: [],
+        notifications: [],
+      });
+      await repo.upsertEpisodeCopies([
+        {
+          trackedSeasonId: "tmdb_movie_999_movie",
+          episodeCode: "S01E01",
+          storageId: "cs_quark_gw",
+          fileIds: ["q_fid_999"],
+          sizeBytes: 1_500_000_000,
+          quality: "4K",
+          runId: "run_q_gw",
+          recordedAt: "2026-12-21T00:01:00.000Z",
+          fileStatus: "present",
+          verifiedAt: "2026-12-21T00:01:00.000Z",
+        },
+      ]);
+
+      const pb = await handleVirtualEmbyRequest(
+        makeReq("POST", "/Items/mov_999/PlaybackInfo", { token: ownerToken }),
+        { repository: repo, resolveDownloadLink: vi.fn(), allowProxyStreams: false },
+      );
+      expect(statusOf(pb)).toBe(200);
+      if (pb.kind === "json") {
+        const sources = (pb.body as { MediaSources: Array<{ Name: string }> }).MediaSources;
+        expect(sources).toHaveLength(1);
+        expect(sources[0]?.Name).toContain("直链");
+        expect(sources[0]?.Name).not.toContain("代理");
+      }
+
+      const redirectRes = await handleVirtualEmbyRequest(
+        makeReq("GET", "/Videos/mov_999/stream", { token: ownerToken }),
+        {
+          repository: repo,
+          resolveDownloadLink: async () => ({
+            url: "https://video-play.drive.quark.cn/ok",
+            headers: {},
+            supportsRedirect: true,
+          }),
+          allowProxyStreams: false,
+        },
+      );
+      expect(redirectRes.kind).toBe("redirect");
+      expect(statusOf(redirectRes)).toBe(302);
+
+      // If SmartStrm fails and Quark falls back to Cookie Range proxy (supportsRedirect=false),
+      // remote mode STILL refuses with 403 rather than proxying bytes over a remote tunnel.
+      const fallbackBlocked = await handleVirtualEmbyRequest(
+        makeReq("GET", "/Videos/mov_999/stream", { token: ownerToken }),
+        {
+          repository: repo,
+          resolveDownloadLink: async () => ({
+            url: "https://dl-pc-zb.drive.quark.cn/slow",
+            headers: { Cookie: "k=v" },
+            supportsRedirect: false,
+          }),
+          allowProxyStreams: false,
+        },
+      );
+      expect(statusOf(fallbackBlocked)).toBe(403);
+    } finally {
+      if (origGw === undefined) delete process.env.MEDIA_TRACK_QUARK_GATEWAY;
+      else process.env.MEDIA_TRACK_QUARK_GATEWAY = origGw;
+    }
+  });
+
   it("exposes exact Bitrate when duration is known, Thumb artwork, and O(1) HMAC-tagged library covers without leaking untagged covers", async () => {
     const repo = new InMemoryWorkflowRepository();
     const { ownerToken } = await seedCatalog(repo);

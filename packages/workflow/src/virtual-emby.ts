@@ -91,11 +91,18 @@ const COMPLETION_RATIO_THRESHOLD = 0.9;
 
 const REDIRECT_PRIORITY_PROVIDERS = new Set(["pan115", "pan123", "guangya", "tianyi"]);
 
+/** True when the optional SmartStrm Quark-TV 302 redirect gateway is configured. */
+export function isQuarkRedirectGatewayEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.MEDIA_TRACK_QUARK_GATEWAY?.trim());
+}
+
 /** True when a storage provider delivers pure HTTP 302 CDN redirects (0 server proxy bandwidth).
- *  Proxy-only providers (Quark / UC) require our server to stream bytes with rotated `__puus`
- *  Cookie + Referer headers and are restricted to local-network access (`allowProxyStreams`). */
+ *  Proxy-only providers (Quark without gateway / UC) require our server to stream bytes with
+ *  rotated `__puus` Cookie + Referer headers and are restricted to local-network access (`allowProxyStreams`). */
 export function isDirectRedirectProvider(provider: string): boolean {
-  return REDIRECT_PRIORITY_PROVIDERS.has(provider);
+  if (REDIRECT_PRIORITY_PROVIDERS.has(provider)) return true;
+  if (provider === "quark" && isQuarkRedirectGatewayEnabled()) return true;
+  return false;
 }
 
 // ── Settings & Token Helpers ─────────────────────────────────────────────────
@@ -407,6 +414,7 @@ export interface VirtualEmbyDownloadResolverInput {
   storage: ConnectedStorage;
   fileId: string;
   userAgent?: string;
+  purpose?: "video" | "subtitle";
 }
 
 export interface VirtualEmbyLoginThrottle {
@@ -934,8 +942,8 @@ function sortPlayableCopies(
       const rankB = driveRank.get(b.storage.id) ?? 9999;
       if (rankA !== rankB) return rankA - rankB;
     } else {
-      const redirA = REDIRECT_PRIORITY_PROVIDERS.has(a.storage.provider) ? 0 : 1;
-      const redirB = REDIRECT_PRIORITY_PROVIDERS.has(b.storage.provider) ? 0 : 1;
+      const redirA = isDirectRedirectProvider(a.storage.provider) ? 0 : 1;
+      const redirB = isDirectRedirectProvider(b.storage.provider) ? 0 : 1;
       if (redirA !== redirB) return redirA - redirB;
       const rankA = driveRank.get(a.storage.id) ?? 9999;
       const rankB = driveRank.get(b.storage.id) ?? 9999;
@@ -1922,7 +1930,7 @@ function buildMediaSourceDto(
   const qualityBadge = formatQualityBadge(copy.quality);
   if (qualityBadge) labelParts.push(qualityBadge);
   if (copy.sizeBytes !== null && copy.sizeBytes > 0) labelParts.push(formatByteSize(copy.sizeBytes));
-  const deliveryHint = REDIRECT_PRIORITY_PROVIDERS.has(copy.storage.provider) ? "直链" : "代理";
+  const deliveryHint = isDirectRedirectProvider(copy.storage.provider) ? "直链" : "代理";
   labelParts.push(deliveryHint);
   const name = labelParts.join(" · ");
   // Issue a short-lived, item-scoped playback token so stream/subtitle URLs in DTOs or player history
@@ -3783,6 +3791,7 @@ async function handleSubtitleStream(input: {
     const link = await input.ctx.resolveDownloadLink({
       storage: copy.storage,
       fileId: sub.fileId,
+      purpose: "subtitle",
     });
     return {
       kind: "subtitle-proxy",

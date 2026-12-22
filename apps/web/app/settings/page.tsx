@@ -786,8 +786,13 @@ function providerLabel(provider: string): string {
 
 async function Pan115Section() {
   await connection();
-  const status = await getPan115ConnectionStatus();
-  const drives = await getAccountConnectedStorages({ includeSpace: true });
+  const [status, drives, me] = await Promise.all([
+    getPan115ConnectionStatus(),
+    getAccountConnectedStorages({ includeSpace: true }),
+    getCurrentAccountSummary(),
+  ]);
+  const strmAdminUrl = process.env.STRM_ADMIN_URL?.trim() || "";
+  const showStrmAdmin = Boolean(strmAdminUrl && (!isMultiUserEnabled() || me?.isOwner));
 
   return (
     <section className="panel" style={{ maxWidth: 720 }}>
@@ -799,6 +804,7 @@ async function Pan115Section() {
           </h2>
           <p className="panel-note">多块网盘统一协作：根据资源画质与剩余空间自动入库，单盘能收齐绝不拆盘</p>
         </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
         {(() => {
           // #93: derive the header badge from ALL drives — 115-only status made
           // a 光鸭/夸克-only user read a permanent misleading 未连接.
@@ -814,6 +820,19 @@ async function Pan115Section() {
             </span>
           );
         })()}
+          {showStrmAdmin ? (
+            <a
+              className="hub-badge"
+              href={strmAdminUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="打开 SmartStrm 后台（夸克TV 取流）"
+            >
+              <ExternalLink size={12} aria-hidden />
+              SmartStrm
+            </a>
+          ) : null}
+        </div>
       </div>
 
       {drives.length === 0 ? (

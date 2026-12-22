@@ -163,6 +163,7 @@ export async function resolveCachedDriveDownloadLink(input: {
   storage: ConnectedStorage;
   fileId: string;
   userAgent?: string;
+  purpose?: "video" | "subtitle";
   cache?: DriveDownloadLinkCache;
   signal?: AbortSignal;
 }): Promise<DriveDownloadLink> {
@@ -183,6 +184,7 @@ export async function resolveCachedDriveDownloadLink(input: {
       return executor.getDownloadUrl({
         fileId: input.fileId,
         ...(input.userAgent ? { userAgent: input.userAgent } : {}),
+        ...(input.purpose ? { purpose: input.purpose } : {}),
         signal: sharedSignal,
       });
     },

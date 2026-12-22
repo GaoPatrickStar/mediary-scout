@@ -1,7 +1,7 @@
 import {
   decodeEmbyMediaSourceId, encodeEmbyMediaSourceId, extractEmbyToken,
-  extractVirtualEmbyPlaybackBinding, handleVirtualEmbyRequest, loadAccountCatalog,
-  loadPlayableCopiesForItem, parseEmbyItemId, verifyVirtualEmbyPlaybackToken,
+  extractVirtualEmbyPlaybackBinding, handleVirtualEmbyRequest, isDirectRedirectProvider,
+  loadAccountCatalog, loadPlayableCopiesForItem, parseEmbyItemId, verifyVirtualEmbyPlaybackToken,
   VIRTUAL_EMBY_SETTING_KEYS, type VirtualEmbyContext, type VirtualEmbyRequest,
   type VirtualEmbyResult, type WorkflowRepository,
 } from "@media-track/workflow";
@@ -154,7 +154,7 @@ export async function handleFamilyVirtualEmbyRequest(req: VirtualEmbyRequest, ct
         return link;
       },
       withPlaybackProgress: async (itemId, mediaSourceId, fn) => {
-        const copies = (await loadPlayableCopiesForItem(scoped, account.id, itemId)).filter((c) => c.storage.status === "active" && ((ctx.allowProxyStreams ?? true) || ["pan115", "pan123", "guangya", "tianyi"].includes(c.storage.provider)));
+        const copies = (await loadPlayableCopiesForItem(scoped, account.id, itemId)).filter((c) => c.storage.status === "active" && ((ctx.allowProxyStreams ?? true) || isDirectRedirectProvider(c.storage.provider)));
         const decoded = mediaSourceId ? decodeEmbyMediaSourceId(mediaSourceId) : null;
         if (mediaSourceId && !decoded) throw new FamilyEmbyError(404, "RESOURCE_NOT_FOUND");
         const candidates = decoded ? copies.filter((c) => c.storage.id === decoded.storageId && c.fileId === decoded.fileId) : copies;

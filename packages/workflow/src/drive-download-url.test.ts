@@ -188,6 +188,163 @@ describe("Quark & UC getDownloadUrl", () => {
     expect(merged).toContain("c=updated");
     expect(merged).toContain("d=new");
   });
+
+  it("uses SmartStrm 302 gateway only for mapped Quark video requests, validates Location, and safely falls back", async () => {
+    const origGw = process.env.MEDIA_TRACK_QUARK_GATEWAY;
+    const origMap = process.env.MEDIA_TRACK_QUARK_GATEWAY_MAP;
+    const origFetch = globalThis.fetch;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const makeFallbackFetch = () =>
+      vi.fn(async () => ({
+        body: {
+          code: 0,
+          data: [
+            {
+              fid: "fid-1",
+              file_name: "fallback.mkv",
+              size: 1024,
+              download_url: "https://dl.quark.example/fallback.mkv",
+            },
+          ],
+        },
+        setCookies: [],
+      }));
+
+    try {
+      process.env.MEDIA_TRACK_QUARK_GATEWAY = "http://smartstrm:8024";
+      process.env.MEDIA_TRACK_QUARK_GATEWAY_MAP = "cs_quark_a=quark,cs_quark_b=Quark2";
+
+      // 1. Mapped Quark2 video -> 302 to external HTTPS CDN -> supportsRedirect=true
+      const seenUrls: string[] = [];
+      globalThis.fetch = vi.fn(async (input) => {
+        seenUrls.push(String(input));
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://video-play.drive.quark.cn/stream?token=ok" },
+        });
+      }) as typeof fetch;
+
+      const fallback1 = makeFallbackFetch();
+      const q2 = new QuarkCookieClient({
+        cookie: "__pus=1",
+        storageId: "cs_quark_b",
+        fetchDownloadResponse: fallback1,
+      });
+      const link = await q2.getDownloadUrl({ fileId: "fid-1" });
+      expect(seenUrls).toEqual(["http://smartstrm:8024/smartstrm_fid/Quark2/fid-1/v.mkv"]);
+      expect(link.supportsRedirect).toBe(true);
+      expect(link.url).toBe("https://video-play.drive.quark.cn/stream?token=ok");
+      expect(fallback1).not.toHaveBeenCalled();
+
+      // 2. Unmapped storageId when map is configured -> skips gateway without probing "quark"
+      seenUrls.length = 0;
+      const fallback2 = makeFallbackFetch();
+      const unmapped = new QuarkCookieClient({
+        cookie: "__pus=1",
+        storageId: "cs_quark_c",
+        fetchDownloadResponse: fallback2,
+      });
+      const linkUnmapped = await unmapped.getDownloadUrl({ fileId: "fid-1" });
+      expect(seenUrls).toEqual([]);
+      expect(linkUnmapped.supportsRedirect).toBe(false);
+      expect(fallback2).toHaveBeenCalledTimes(1);
+
+      // 3. UC profile never touches Quark gateway
+      seenUrls.length = 0;
+      const fallback3 = makeFallbackFetch();
+      const uc = new QuarkCookieClient({
+        cookie: "__pus=1",
+        profile: UC_PROFILE,
+        fetchDownloadResponse: fallback3,
+      });
+      const linkUc = await uc.getDownloadUrl({ fileId: "fid-1" });
+      expect(seenUrls).toEqual([]);
+      expect(linkUc.supportsRedirect).toBe(false);
+
+      // 4. Subtitle purpose bypasses video transcode gateway
+      seenUrls.length = 0;
+      const fallback4 = makeFallbackFetch();
+      const qSub = new QuarkCookieClient({
+        cookie: "__pus=1",
+        storageId: "cs_quark_a",
+        fetchDownloadResponse: fallback4,
+      });
+      const linkSub = await qSub.getDownloadUrl({ fileId: "sub-1", purpose: "subtitle" });
+      expect(seenUrls).toEqual([]);
+      expect(linkSub.supportsRedirect).toBe(false);
+
+      // 5. Unsafe/relative redirect Location (/login or loopback) is rejected immediately without retrying
+      for (const badLoc of ["/login", "http://127.0.0.1:8024/secret"]) {
+        const probeMock = vi.fn(async () => new Response(null, { status: 302, headers: { location: badLoc } }));
+        globalThis.fetch = probeMock as typeof fetch;
+        const fb = makeFallbackFetch();
+        const client = new QuarkCookieClient({
+          cookie: "__pus=1",
+          storageId: "cs_quark_a",
+          fetchDownloadResponse: fb,
+        });
+        const res = await client.getDownloadUrl({ fileId: "fid-1" });
+        expect(probeMock).toHaveBeenCalledTimes(1);
+        expect(res.supportsRedirect).toBe(false);
+        expect(fb).toHaveBeenCalledTimes(1);
+      }
+
+      // 6. 404 does not retry; 502 retries once and succeeds
+      const mock404 = vi.fn(async () => new Response("not found", { status: 404 }));
+      globalThis.fetch = mock404 as typeof fetch;
+      const fb404 = makeFallbackFetch();
+      const res404 = await new QuarkCookieClient({
+        cookie: "__pus=1",
+        storageId: "cs_quark_a",
+        fetchDownloadResponse: fb404,
+      }).getDownloadUrl({ fileId: "fid-404" });
+      expect(mock404).toHaveBeenCalledTimes(1);
+      expect(res404.supportsRedirect).toBe(false);
+
+      let calls502 = 0;
+      const mock502Then302 = vi.fn(async () => {
+        calls502 += 1;
+        if (calls502 === 1) return new Response("bad gateway", { status: 502 });
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://video-play.drive.quark.cn/retry-ok" },
+        });
+      });
+      globalThis.fetch = mock502Then302 as typeof fetch;
+      const resRetry = await new QuarkCookieClient({
+        cookie: "__pus=1",
+        storageId: "cs_quark_a",
+        fetchDownloadResponse: makeFallbackFetch(),
+      }).getDownloadUrl({ fileId: "fid-retry" });
+      expect(mock502Then302).toHaveBeenCalledTimes(2);
+      expect(resRetry.supportsRedirect).toBe(true);
+      expect(resRetry.url).toBe("https://video-play.drive.quark.cn/retry-ok");
+
+      // 7. Pre-aborted signal throws immediately without hitting gateway or fallback
+      const ac = new AbortController();
+      ac.abort(new Error("caller-cancelled"));
+      const mockAbort = vi.fn();
+      globalThis.fetch = mockAbort as typeof fetch;
+      const fbAbort = makeFallbackFetch();
+      await expect(
+        new QuarkCookieClient({
+          cookie: "__pus=1",
+          storageId: "cs_quark_a",
+          fetchDownloadResponse: fbAbort,
+        }).getDownloadUrl({ fileId: "fid-abort", signal: ac.signal }),
+      ).rejects.toThrow("caller-cancelled");
+      expect(mockAbort).not.toHaveBeenCalled();
+      expect(fbAbort).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      globalThis.fetch = origFetch;
+      if (origGw === undefined) delete process.env.MEDIA_TRACK_QUARK_GATEWAY;
+      else process.env.MEDIA_TRACK_QUARK_GATEWAY = origGw;
+      if (origMap === undefined) delete process.env.MEDIA_TRACK_QUARK_GATEWAY_MAP;
+      else process.env.MEDIA_TRACK_QUARK_GATEWAY_MAP = origMap;
+    }
+  });
 });
 
 describe("123Pan getDownloadUrl", () => {

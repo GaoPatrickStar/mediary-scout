@@ -19,6 +19,7 @@
 import { parseFiniteMetric } from "./domain.js";
 import { fetchWithTimeout } from "./fetch-with-timeout.js";
 import { DriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import { assertSafeExternalHttpUrl } from "./safe-external-url.js";
 
 /** The per-brand half of the family protocol: everything that actually differs. */
 export interface CloudDriveProfile {
@@ -130,6 +131,9 @@ export type QuarkFetchDownloadResponse = (
 
 export interface QuarkCookieClientOptions {
   cookie: string;
+  /** 巡影的网盘存储 id（connected_storages.id）。多夸克账号时用它查
+   *  MEDIA_TRACK_QUARK_GATEWAY_MAP，决定该存储对应的 SmartStrm 存储名。 */
+  storageId?: string;
   /** Which family member to talk to. Defaults to 夸克 (back-compat: every caller
    *  written before UC existed passes only a cookie). */
   profile?: CloudDriveProfile;
@@ -192,6 +196,7 @@ export const isCloudDriveAuthError = isQuarkAuthError;
 
 export class QuarkCookieClient {
   private readonly cookie: string;
+  private readonly storageId: string | undefined;
   private readonly profile: CloudDriveProfile;
   private readonly fetchJson: QuarkFetchJson;
   private readonly fetchDownloadResponse: QuarkFetchDownloadResponse;
@@ -209,6 +214,7 @@ export class QuarkCookieClient {
       throw new Error("QUARK_COOKIE is required to create QuarkCookieClient");
     }
     this.cookie = cookie;
+    this.storageId = options.storageId;
     this.profile = options.profile ?? QUARK_PROFILE;
     this.fetchJson = options.fetchJson ?? defaultFetchJson;
     this.fetchDownloadResponse =
@@ -472,6 +478,24 @@ export class QuarkCookieClient {
     return { totalBytes, usedBytes };
   }
 
+  /** 该存储对应的 SmartStrm 存储名：读 MEDIA_TRACK_QUARK_GATEWAY_MAP
+   *  （格式 cs_quark_aaa=quark,cs_quark_bbb=Quark2）。
+   *  - 未配置映射表（单账号场景）：默认用 "quark"。
+   *  - 已配置映射表且携带 storageId 但未命中：返回 null 跳过网关，避免跨账号误查 "quark"。 */
+  private smartStrmStorageName(): string | null {
+    const raw = process.env.MEDIA_TRACK_QUARK_GATEWAY_MAP?.trim();
+    if (!raw) return "quark";
+    if (!this.storageId) return "quark";
+    for (const pair of raw.split(",")) {
+      const [id, name] = pair.split("=").map((part) => part.trim());
+      if (id && name && id === this.storageId) return name;
+    }
+    console.warn(
+      `[quark-gateway] storageId=${this.storageId} not found in MEDIA_TRACK_QUARK_GATEWAY_MAP; falling back to cookie Range proxy`,
+    );
+    return null;
+  }
+
   /**
    * Resolve a CDN download URL for a Quark/UC file id (`POST /1/clouddrive/file/download`).
    * Live-verified 2026-11-28:
@@ -480,7 +504,76 @@ export class QuarkCookieClient {
    *    merged into the Cookie header sent to the CDN (alongside Referer + desktop UA);
    *    bare players get 403/412, so `supportsRedirect` is `false` (served via Range proxy).
    */
-  async getDownloadUrl(input: { fileId: string; signal?: AbortSignal }): Promise<DriveDownloadLink> {
+  async getDownloadUrl(input: {
+    fileId: string;
+    signal?: AbortSignal;
+    purpose?: "video" | "subtitle";
+  }): Promise<DriveDownloadLink> {
+    // 夸克取流直连：仅对夸克视频（非 UC、非外挂字幕）向同 docker 网络的 SmartStrm
+    // （夸克网盘TV 驱动）要一次 302，把最终夸克 CDN 地址直接交给播放器 —— 0 字节代理。
+    // 开关 = 环境变量 MEDIA_TRACK_QUARK_GATEWAY（如 http://smartstrm:8024），
+    // 去掉即回退到下面的 Range 代理逻辑。
+    const gwBase = process.env.MEDIA_TRACK_QUARK_GATEWAY?.trim();
+    if (gwBase && this.profile.key === "quark" && input.purpose !== "subtitle") {
+      const storageName = this.smartStrmStorageName();
+      if (storageName) {
+        const probeUrl = `${gwBase.replace(/\/$/, "")}/smartstrm_fid/${encodeURIComponent(storageName)}/${encodeURIComponent(input.fileId)}/v.mkv`;
+        // SmartStrm 自己到夸克开放接口的读超时是 10s（实测偶发 10s 读超时），
+        // 这里给 12s 并对 5xx / 网络超时重试一次；4xx 或非法 Location 立即回退，避免无意义等待。
+        let lastFailure = "unknown";
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          if (input.signal?.aborted) {
+            throw input.signal.reason ?? new Error("QUARK_GATEWAY_ABORTED");
+          }
+          try {
+            const probe = await fetchWithTimeout(
+              probeUrl,
+              {
+                method: "GET",
+                redirect: "manual",
+                ...(input.signal ? { signal: input.signal } : {}),
+              },
+              12000,
+            );
+            const location = probe.headers.get("location")?.trim() ?? "";
+            if (probe.body) {
+              try {
+                await probe.body.cancel();
+              } catch {
+                // ignore
+              }
+            }
+            if (probe.status >= 300 && probe.status < 400 && location) {
+              try {
+                const safeLocation = assertSafeExternalHttpUrl(location, "QUARK_GATEWAY_REDIRECT");
+                return {
+                  url: safeLocation,
+                  headers: {},
+                  supportsRedirect: true,
+                  ttlMs: 4 * 60 * 1000,
+                };
+              } catch (locErr) {
+                lastFailure = `unsafe redirect location (${locErr instanceof Error ? locErr.message : String(locErr)})`;
+                break;
+              }
+            }
+            lastFailure = `HTTP ${probe.status}`;
+            // 4xx（存储名不存在 / 鉴权失败 / 文件不存在）重试无意义，立即回退
+            if (probe.status >= 400 && probe.status < 500) {
+              break;
+            }
+          } catch (err) {
+            if (input.signal?.aborted) {
+              throw input.signal.reason ?? err;
+            }
+            lastFailure = err instanceof Error ? err.message : String(err);
+          }
+        }
+        console.warn(
+          `[quark-gateway] fallback to Range proxy (storage=${storageName}${this.storageId ? ` id=${this.storageId}` : ""} reason=${lastFailure})`,
+        );
+      }
+    }
     const downloadUserAgent = this.profile.downloadUserAgent ?? this.profile.userAgent;
     const { body, setCookies } = await this.fetchDownloadResponse(
       `${this.profile.baseUrl}/1/clouddrive/file/download?${this.profile.query}`,
