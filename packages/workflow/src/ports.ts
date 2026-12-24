@@ -156,6 +156,7 @@ export interface StorageExecutor {
     url: string;
     password?: string;
     maxRequests?: number;
+    maxDepth?: number;
   }): Promise<SharePreviewListing>;
   /** Resolve a playable direct download URL for a single file id on this drive.
    *  Throws DriveFileNotFoundError if the file was deleted/trashed on the drive,

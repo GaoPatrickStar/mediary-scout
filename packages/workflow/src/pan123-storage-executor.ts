@@ -136,23 +136,30 @@ export class Pan123StorageExecutor implements StorageExecutor {
 
   /** CN-01 read-only share preview: list a 123 share's files WITHOUT transferring.
    *  Dead / denied / unparseable shares return `unavailable` (never throw); auth errors
-   *  still surface so the drive can freeze. Folder children are expanded one level,
+   *  still surface so the drive can freeze. Folder children are expanded breadth-first up
+   *  to `maxDepth` (default 2: show root -> season/edition folders -> episode files),
    *  bounded by `maxRequests` (hitting the bound marks the listing `partial`). */
-  async previewShare(input: { url: string; password?: string; maxRequests?: number }): Promise<SharePreviewListing> {
+  async previewShare(input: {
+    url: string;
+    password?: string;
+    maxRequests?: number;
+    maxDepth?: number;
+  }): Promise<SharePreviewListing> {
     const parsed = parsePan123ShareUrl(input.url);
     if (!parsed) return { status: "unavailable", files: [], reason: "unparseable_share_url", requests: 0 };
     const sharePwd = input.password || parsed.sharePwd;
-    const maxRequests = Math.max(1, input.maxRequests ?? 4);
+    const maxRequests = Math.max(1, input.maxRequests ?? 6);
+    const maxDepth = Math.max(0, input.maxDepth ?? 2);
     const files: SharePreviewFile[] = [];
     let requests = 0;
     let truncated = false;
     try {
       const root = await this.client.listShareDir({ shareKey: parsed.shareKey, sharePwd });
       requests += 1;
-      const folders: Pan123Item[] = [];
+      const queue: Array<{ id: string; path: string; depth: number }> = [];
       for (const item of root) {
         if (item.isFolder) {
-          folders.push(item);
+          if (maxDepth >= 1) queue.push({ id: item.id, path: item.name, depth: 1 });
           files.push({ path: item.name, name: item.name, isFolder: true });
         } else {
           files.push({
@@ -162,11 +169,12 @@ export class Pan123StorageExecutor implements StorageExecutor {
           });
         }
       }
-      for (const folder of folders) {
+      while (queue.length > 0) {
         if (requests >= maxRequests) {
           truncated = true;
           break;
         }
+        const folder = queue.shift()!;
         const children = await this.client.listShareDir({
           shareKey: parsed.shareKey,
           sharePwd,
@@ -174,9 +182,12 @@ export class Pan123StorageExecutor implements StorageExecutor {
         });
         requests += 1;
         for (const child of children) {
-          const path = `${folder.name}/${child.name}`;
+          const path = `${folder.path}/${child.name}`;
           if (child.isFolder) {
             files.push({ path, name: child.name, isFolder: true });
+            if (folder.depth < maxDepth) {
+              queue.push({ id: child.id, path, depth: folder.depth + 1 });
+            }
           } else {
             files.push({ path, name: child.name, ...(child.size > 0 ? { sizeBytes: child.size } : {}) });
           }

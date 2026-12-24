@@ -120,13 +120,20 @@ export class QuarkStorageExecutor implements StorageExecutor {
 
   /** CN-01 read-only share preview: token + sharepage detail WITHOUT saving anything.
    *  Dead / denied / unparseable shares return `unavailable` (never throw); auth errors
-   *  still surface so the drive can freeze. Sub-folders are expanded one level, bounded
+   *  still surface so the drive can freeze. Sub-folders are expanded breadth-first up to
+   *  `maxDepth` (default 2: show root -> season/edition folders -> episode files), bounded
    *  by `maxRequests` (hitting the bound marks the listing `partial`). */
-  async previewShare(input: { url: string; password?: string; maxRequests?: number }): Promise<SharePreviewListing> {
+  async previewShare(input: {
+    url: string;
+    password?: string;
+    maxRequests?: number;
+    maxDepth?: number;
+  }): Promise<SharePreviewListing> {
     const parsed = parseCloudFamilyShareUrl(input.url, this.profile);
     if (!parsed) return { status: "unavailable", files: [], reason: "unparseable_share_url", requests: 0 };
     const passcode = input.password || parsed.passcode;
-    const maxRequests = Math.max(1, input.maxRequests ?? 4);
+    const maxRequests = Math.max(1, input.maxRequests ?? 6);
+    const maxDepth = Math.max(0, input.maxDepth ?? 2);
     const files: SharePreviewFile[] = [];
     let requests = 0;
     let truncated = false;
@@ -139,24 +146,25 @@ export class QuarkStorageExecutor implements StorageExecutor {
       requests += 1;
       const root = await this.client.listShareDetail({ pwd_id: parsed.pwdId, stoken, pdirFid: "0" });
       requests += 1;
-      const folders: Array<{ fid: string; name: string }> = [];
+      const queue: Array<{ fid: string; path: string; depth: number }> = [];
       for (const item of root) {
         const name = item.file_name ?? "";
         if (!name) continue;
         if (item.dir === true) {
           const fid = item.fid ?? "";
-          if (fid) folders.push({ fid, name });
+          if (fid && maxDepth >= 1) queue.push({ fid, path: name, depth: 1 });
           files.push({ path: name, name, isFolder: true });
         } else {
           const sizeBytes = sizeOf(item);
           files.push({ path: name, name, ...(sizeBytes === undefined ? {} : { sizeBytes }) });
         }
       }
-      for (const folder of folders) {
+      while (queue.length > 0) {
         if (requests >= maxRequests) {
           truncated = true;
           break;
         }
+        const folder = queue.shift()!;
         const children = await this.client.listShareDetail({
           pwd_id: parsed.pwdId,
           stoken,
@@ -166,9 +174,13 @@ export class QuarkStorageExecutor implements StorageExecutor {
         for (const item of children) {
           const name = item.file_name ?? "";
           if (!name) continue;
-          const path = `${folder.name}/${name}`;
+          const path = `${folder.path}/${name}`;
           if (item.dir === true) {
             files.push({ path, name, isFolder: true });
+            const fid = item.fid ?? "";
+            if (fid && folder.depth < maxDepth) {
+              queue.push({ fid, path, depth: folder.depth + 1 });
+            }
           } else {
             const sizeBytes = sizeOf(item);
             files.push({ path, name, ...(sizeBytes === undefined ? {} : { sizeBytes }) });
