@@ -2973,7 +2973,14 @@ export async function handleVirtualEmbyRequest(
   // Filters: GET /Items/Filters & GET /Items/Filters2 (genre / tag / year / studio filter bar)
   if (method === "GET" && lower[0] === "items" && (lower[1] === "filters" || lower[1] === "filters2")) {
     const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? undefined;
-    const { genres, studios, tags, years } = collectCatalogFilters(catalog, parentId);
+    const includeItemTypes = parseCsvSet(
+      req.query.get("IncludeItemTypes") ?? req.query.get("includeItemTypes"),
+    );
+    const { genres, studios, tags, years } = collectCatalogFilters(
+      catalog,
+      parentId,
+      includeItemTypes.size > 0 ? includeItemTypes : undefined,
+    );
     if (lower[1] === "filters2") {
       return {
         kind: "json",
@@ -3173,7 +3180,11 @@ export async function handleVirtualEmbyRequest(
     const studios = parseDelimitedSet(req.query.get("Studios") ?? req.query.get("studios"));
     const studioIds = parseDelimitedSet(req.query.get("StudioIds") ?? req.query.get("studioIds"));
     const personIds = parseDelimitedSet(req.query.get("PersonIds") ?? req.query.get("personIds"));
-    const years = parseYearSet(req.query.get("Years") ?? req.query.get("years"));
+    const years = parseYearSet(
+      [req.query.get("Years") ?? req.query.get("years"), req.query.get("YearIds") ?? req.query.get("yearIds")]
+        .filter(Boolean)
+        .join(","),
+    );
     const recursive = (req.query.get("Recursive") ?? req.query.get("recursive") ?? "").toLowerCase() === "true";
     const searchTerm = (req.query.get("SearchTerm") ?? req.query.get("searchTerm") ?? "").trim() || undefined;
     const sortBy = req.query.get("SortBy") ?? req.query.get("sortBy") ?? "SortName";
@@ -3197,6 +3208,59 @@ export async function handleVirtualEmbyRequest(
           nowMs,
         });
       }
+    }
+
+    // Named facet listing (e.g. Hills calls GET /Users/{uid}/Items?IncludeItemTypes=Tag)
+    const requestedNamedFacetTypes = new Set([...includeItemTypes].filter((t) => NAMED_FACET_TYPES.has(t)));
+    if (requestedNamedFacetTypes.size > 0) {
+      const catalogTypes = new Set([...includeItemTypes].filter((t) => !NAMED_FACET_TYPES.has(t)));
+      let items = buildNamedFacetItems(
+        catalog,
+        parentId,
+        requestedNamedFacetTypes,
+        serverId,
+        catalogTypes.size > 0 ? catalogTypes : undefined,
+      );
+      if (catalogTypes.size > 0) {
+        items = items.concat(
+          queryItems(catalog, dtoCtx, {
+            ...(parentId ? { parentId } : {}),
+            ...(ids.size > 0 ? { ids } : {}),
+            includeItemTypes: catalogTypes,
+            ...(excludeItemTypes.size > 0 ? { excludeItemTypes } : {}),
+            ...(filters.size > 0 ? { filters } : {}),
+            ...(genres.size > 0 ? { genres } : {}),
+            ...(genreIds.size > 0 ? { genreIds } : {}),
+            ...(tags.size > 0 ? { tags } : {}),
+            ...(tagIds.size > 0 ? { tagIds } : {}),
+            ...(studios.size > 0 ? { studios } : {}),
+            ...(studioIds.size > 0 ? { studioIds } : {}),
+            ...(personIds.size > 0 ? { personIds } : {}),
+            ...(years.size > 0 ? { years } : {}),
+            recursive,
+            sortBy,
+            sortOrder,
+          }),
+        );
+      }
+      if (searchTerm) {
+        const q = searchTerm.toLowerCase();
+        items = items.filter((d) => String(d["Name"] ?? "").toLowerCase().includes(q));
+      }
+      const facetDesc = sortOrder.trim().toLowerCase() === "descending";
+      const facetDir = facetDesc ? -1 : 1;
+      items.sort(
+        (a, b) =>
+          facetDir *
+          String(a["Name"] ?? "").localeCompare(String(b["Name"] ?? ""), "zh-Hans-CN"),
+      );
+      const facetPaged =
+        limit !== undefined ? items.slice(startIndex, startIndex + limit) : items.slice(startIndex);
+      return {
+        kind: "json",
+        status: 200,
+        body: { Items: facetPaged, TotalRecordCount: items.length, StartIndex: startIndex },
+      };
     }
 
     const all = queryItems(catalog, dtoCtx, {
@@ -3344,19 +3408,80 @@ export async function handleVirtualEmbyRequest(
   // Tags: GET /Tags (derived sub-category tags for client category filters)
   if (method === "GET" && lower[0] === "tags") {
     const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? undefined;
-    const { tags } = collectCatalogFilters(catalog, parentId);
+    const includeItemTypes = parseCsvSet(
+      req.query.get("IncludeItemTypes") ?? req.query.get("includeItemTypes"),
+    );
+    const { tags } = collectCatalogFilters(
+      catalog,
+      parentId,
+      includeItemTypes.size > 0 ? includeItemTypes : undefined,
+    );
     const items = tags.map((name) => ({
       Name: name,
       ServerId: serverId,
       Id: deterministicNamedId("tag", name),
       Type: "Tag",
+      ImageTags: {},
+      UserData: emptyUserDataDto(),
     }));
     return { kind: "json", status: 200, body: { Items: items, TotalRecordCount: items.length, StartIndex: 0 } };
   }
 
-  // Genres / Studios / Persons (empty valid collections)
-  if (method === "GET" && (lower[0] === "genres" || lower[0] === "studios" || lower[0] === "persons")) {
-    return { kind: "json", status: 200, body: { Items: [], TotalRecordCount: 0, StartIndex: 0 } };
+  // Facet list endpoints used by Emby/Hills filter bars:
+  // GET /Genres, /Studios, /Years, /OfficialRatings, /Persons
+  if (
+    method === "GET" &&
+    (lower[0] === "genres" ||
+      lower[0] === "studios" ||
+      lower[0] === "years" ||
+      lower[0] === "officialratings" ||
+      lower[0] === "persons")
+  ) {
+    const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? undefined;
+    const includeItemTypes = parseCsvSet(
+      req.query.get("IncludeItemTypes") ?? req.query.get("includeItemTypes"),
+    );
+    const searchTerm = (req.query.get("SearchTerm") ?? req.query.get("searchTerm") ?? "").trim().toLowerCase();
+    const startIndex = parseNonNegInt(req.query.get("StartIndex") ?? req.query.get("startIndex"), 0);
+    const limitParam = req.query.get("Limit") ?? req.query.get("limit");
+    const limit = limitParam ? clampLimit(limitParam, 200) : undefined;
+    const sortDesc =
+      (req.query.get("SortOrder") ?? req.query.get("sortOrder") ?? "").trim().toLowerCase() === "descending";
+
+    const facetTypeMap: Record<string, string> = {
+      genres: "genre",
+      studios: "studio",
+      years: "year",
+      officialratings: "officialrating",
+      persons: "person",
+    };
+    const facetType = facetTypeMap[lower[0]];
+    const requested = new Set(facetType ? [facetType] : []);
+    let items = buildNamedFacetItems(
+      catalog,
+      parentId,
+      requested,
+      serverId,
+      includeItemTypes.size > 0 ? includeItemTypes : undefined,
+    );
+    if (searchTerm) {
+      items = items.filter((i) => String(i["Name"] ?? "").toLowerCase().includes(searchTerm));
+    }
+    const dir = sortDesc ? -1 : 1;
+    items.sort((a, b) => {
+      if (facetType === "year") {
+        const ya = Number(a["ProductionYear"] ?? 0);
+        const yb = Number(b["ProductionYear"] ?? 0);
+        return dir * (ya - yb);
+      }
+      return dir * String(a["Name"] ?? "").localeCompare(String(b["Name"] ?? ""), "zh-Hans-CN");
+    });
+    const paged = limit !== undefined ? items.slice(startIndex, startIndex + limit) : items.slice(startIndex);
+    return {
+      kind: "json",
+      status: 200,
+      body: { Items: paged, TotalRecordCount: items.length, StartIndex: startIndex },
+    };
   }
 
   return {
@@ -4163,14 +4288,98 @@ function findSingleItemDto(
   return null;
 }
 
+function resolveFilterTypeScope(includeItemTypes?: Set<string>): { movies: boolean; series: boolean } {
+  if (!includeItemTypes || includeItemTypes.size === 0) return { movies: true, series: true };
+  const movieLike = includeItemTypes.has("movie");
+  const seriesLike = ["series", "season", "episode", "tvchannel"].some((t) => includeItemTypes.has(t));
+  if (movieLike && !seriesLike) return { movies: true, series: false };
+  if (seriesLike && !movieLike) return { movies: false, series: true };
+  return { movies: true, series: true };
+}
+
+const NAMED_FACET_TYPES = new Set(["tag", "genre", "studio", "year", "person", "officialrating"]);
+
+function emptyUserDataDto(): Record<string, unknown> {
+  return { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false };
+}
+
+/**
+ * Build Emby "named facet" items (Tag / Genre / Studio / Year / Person / OfficialRating)
+ * so clients that list filter values through `GET /Users/{uid}/Items?IncludeItemTypes=Tag`
+ * (e.g. Hills) receive real values instead of an empty list.
+ */
+function buildNamedFacetItems(
+  catalog: AccountCatalog,
+  parentId: string | undefined,
+  requestedTypes: Set<string>,
+  serverId: string,
+  includeItemTypes?: Set<string>,
+): Record<string, unknown>[] {
+  const filters = collectCatalogFilters(catalog, parentId, includeItemTypes);
+  const items: Record<string, unknown>[] = [];
+
+  if (requestedTypes.has("tag")) {
+    for (const name of filters.tags) {
+      items.push({
+        Name: name,
+        ServerId: serverId,
+        Id: deterministicNamedId("tag", name),
+        Type: "Tag",
+        ImageTags: {},
+        UserData: emptyUserDataDto(),
+      });
+    }
+  }
+  if (requestedTypes.has("genre")) {
+    for (const name of filters.genres) {
+      items.push({
+        Name: name,
+        ServerId: serverId,
+        Id: deterministicNamedId("genre", name),
+        Type: "Genre",
+        ImageTags: {},
+        UserData: emptyUserDataDto(),
+      });
+    }
+  }
+  if (requestedTypes.has("studio")) {
+    for (const name of filters.studios) {
+      items.push({
+        Name: name,
+        ServerId: serverId,
+        Id: deterministicNamedId("studio", name),
+        Type: "Studio",
+        ImageTags: {},
+        UserData: emptyUserDataDto(),
+      });
+    }
+  }
+  if (requestedTypes.has("year")) {
+    for (const year of filters.years) {
+      items.push({
+        Name: String(year),
+        ServerId: serverId,
+        Id: String(year),
+        Type: "Year",
+        ProductionYear: year,
+        ImageTags: {},
+        UserData: emptyUserDataDto(),
+      });
+    }
+  }
+  return items;
+}
+
 function collectCatalogFilters(
   catalog: AccountCatalog,
   parentId?: string,
+  includeItemTypes?: Set<string>,
 ): { genres: string[]; studios: string[]; tags: string[]; years: number[] } {
   const genreSet = new Set<string>();
   const studioSet = new Set<string>();
   const tagSet = new Set<string>();
   const yearSet = new Set<number>();
+  const scope = resolveFilterTypeScope(includeItemTypes);
   const absorb = (
     year: number | undefined,
     enrichment: TmdbTitleEnrichment | null,
@@ -4184,15 +4393,21 @@ function collectCatalogFilters(
   };
 
   if (!parentId) {
-    for (const m of catalog.movies) absorb(m.title.year, m.enrichment, subCategoryTagForMovie(m));
-    for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
-    for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
+    if (scope.movies) {
+      for (const m of catalog.movies) absorb(m.title.year, m.enrichment, subCategoryTagForMovie(m));
+    }
+    if (scope.series) {
+      for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
+      for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
+    }
   } else {
     const parent = parseEmbyItemId(parentId);
     if (parent?.kind === "library") {
       if (parent.library === "movies") {
-        for (const m of catalog.movies) absorb(m.title.year, m.enrichment, subCategoryTagForMovie(m));
-      } else {
+        if (scope.movies) {
+          for (const m of catalog.movies) absorb(m.title.year, m.enrichment, subCategoryTagForMovie(m));
+        }
+      } else if (scope.series) {
         for (const s of seriesForLibrary(catalog, parent.library)) {
           absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
         }

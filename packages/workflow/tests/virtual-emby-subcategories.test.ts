@@ -256,5 +256,109 @@ describe("Virtual Emby derived sub-category Tags", () => {
         expect(items.map((i) => i.Name)).toEqual(["孤独摇滚"]);
       }
     }
+
+    // 5. Hills-style facet discovery via /Users/{uid}/Items?IncludeItemTypes=Tag
+    const hillsTags = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Users/${userId}/Items`, {
+        token,
+        query: {
+          Recursive: "true",
+          ParentId: EMBY_LIBRARY_IDS.tv,
+          IncludeItemTypes: "Tag",
+          SortBy: "SortName",
+          SortOrder: "Ascending",
+          Limit: "60",
+          StartIndex: "0",
+        },
+      }),
+      ctx,
+    );
+    expect(hillsTags.kind).toBe("json");
+    if (hillsTags.kind === "json") {
+      const items = (hillsTags.body as { Items: Array<{ Name: string; Type: string }> }).Items;
+      expect(items.map((i) => i.Name)).toEqual(["国产剧", "欧美剧"]);
+      expect(items.every((i) => i.Type === "Tag")).toBe(true);
+    }
+
+    // 6. Hills-style facet endpoints: /Genres, /Years, /Studios, /OfficialRatings
+    const genresRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Genres", {
+        token,
+        query: {
+          ParentId: EMBY_LIBRARY_IDS.anime,
+          IncludeItemTypes: "Series",
+          SortBy: "SortName",
+          SortOrder: "Ascending",
+        },
+      }),
+      ctx,
+    );
+    expect(genresRes.kind).toBe("json");
+    if (genresRes.kind === "json") {
+      const items = (genresRes.body as { Items: Array<{ Name: string; Type: string }> }).Items;
+      expect(items.map((i) => i.Name)).toEqual(["动画"]);
+      expect(items[0]?.Type).toBe("Genre");
+    }
+
+    const yearsRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/Years", {
+        token,
+        query: { ParentId: EMBY_LIBRARY_IDS.tv, IncludeItemTypes: "Series" },
+      }),
+      ctx,
+    );
+    expect(yearsRes.kind).toBe("json");
+    if (yearsRes.kind === "json") {
+      const items = (yearsRes.body as { Items: Array<{ Name: string; Type: string }> }).Items;
+      expect(items.map((i) => i.Name)).toEqual(["2024"]);
+      expect(items[0]?.Type).toBe("Year");
+    }
+
+    const ratingsRes = await handleVirtualEmbyRequest(
+      makeReq("GET", "/OfficialRatings", { token, query: { ParentId: EMBY_LIBRARY_IDS.tv } }),
+      ctx,
+    );
+    expect(ratingsRes.kind).toBe("json");
+    if (ratingsRes.kind === "json") {
+      expect((ratingsRes.body as { TotalRecordCount: number }).TotalRecordCount).toBe(0);
+    }
+
+    // 7. Filtering by facet IDs/years returned from the facet endpoints
+    if (genresRes.kind === "json") {
+      const animeGenreId = (genresRes.body as { Items: Array<{ Id: string }> }).Items[0]!.Id;
+      const byGenreId = await handleVirtualEmbyRequest(
+        makeReq("GET", `/Users/${userId}/Items`, {
+          token,
+          query: {
+            ParentId: EMBY_LIBRARY_IDS.anime,
+            IncludeItemTypes: "Series",
+            GenreIds: animeGenreId,
+          },
+        }),
+        ctx,
+      );
+      expect(byGenreId.kind).toBe("json");
+      if (byGenreId.kind === "json") {
+        const names = (byGenreId.body as { Items: Array<{ Name: string }> }).Items.map((i) => i.Name);
+        expect(names).toEqual(["凡人修仙传", "孤独摇滚"]);
+      }
+    }
+
+    const byYearIds = await handleVirtualEmbyRequest(
+      makeReq("GET", `/Users/${userId}/Items`, {
+        token,
+        query: {
+          ParentId: EMBY_LIBRARY_IDS.tv,
+          IncludeItemTypes: "Series",
+          YearIds: "2024",
+        },
+      }),
+      ctx,
+    );
+    expect(byYearIds.kind).toBe("json");
+    if (byYearIds.kind === "json") {
+      const names = (byYearIds.body as { Items: Array<{ Name: string }> }).Items.map((i) => i.Name);
+      expect(names.sort()).toEqual(["庆余年", "熊家餐馆"]);
+    }
   });
 });
