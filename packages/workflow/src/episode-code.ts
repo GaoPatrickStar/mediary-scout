@@ -15,6 +15,11 @@ const MULTI_EPISODE_RE =
 const VARIETY_SPLIT_PART_RE =
   /第\s*\d{1,4}\s*期\s*[上中下]|(?:上|中|下)\s*(?:期|篇|集)(?:$|[\s._\-[\]()】）])|纯享版|加更版|会员加长|直拍/i;
 
+/** Derivative cuts are not the main episode even when the filename carries an
+ *  SxxEyy / continuous episode number. `纯享版` is the common case: a variety
+ *  show's clip pack named `Show·纯享版.S01E47.mkv` is not Season 3 Episode 1. */
+const DERIVATIVE_CUT_RE = /纯享版?|加更版|会员加长|直拍/i;
+
 function formatEpisodeCode(seasonNumber: number, episodeNumber: number): string {
   return `S${String(seasonNumber).padStart(2, "0")}E${String(episodeNumber).padStart(2, "0")}`;
 }
@@ -139,6 +144,11 @@ export function isMultiEpisodeFileName(fileName: string | undefined): boolean {
   return MULTI_EPISODE_RE.test(stem);
 }
 
+export function isDerivativeCutFileName(fileName: string | undefined): boolean {
+  if (!fileName) return false;
+  return DERIVATIVE_CUT_RE.test(fileName.replace(/\.[A-Za-z0-9]+$/, "").trim());
+}
+
 /**
  * The episode-identity contract between storage listings and workflow state:
  * a file is "visible" as an episode exactly when its FILE NAME alone exposes
@@ -147,7 +157,7 @@ export function isMultiEpisodeFileName(fileName: string | undefined): boolean {
  * code in the name — see the rename step in staging normalization.
  */
 export function episodeCodeFromFileName(name: string): string | null {
-  if (isNonEpisodeExtraFileName(name) || isMultiEpisodeFileName(name)) {
+  if (isNonEpisodeExtraFileName(name) || isMultiEpisodeFileName(name) || isDerivativeCutFileName(name)) {
     return null;
   }
   // Episode allows up to 4 digits for 1000+ episode anime (One Piece/柯南/蜡笔小新);

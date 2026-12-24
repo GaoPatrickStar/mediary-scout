@@ -61,6 +61,14 @@ describe("acquisition skill — localized, sectioned, on-demand manual", () => {
     expect(tv.toLowerCase()).toMatch(/subtitle/); // each video's subtitle rides in the same season's fileIds
   });
 
+  it("the tv section rejects 纯享版/derivative clip packs as main episodes", () => {
+    const tv = readSkillSection("tv");
+    expect(tv).toMatch(/纯享版/);
+    expect(tv).toMatch(/衍生剪辑/);
+    expect(tv).toMatch(/113–166/);
+    expect(tv).toMatch(/Never map/);
+  });
+
   it("gives each agent an index pointing at exactly its responsibility sections", () => {
     const movieIndex = skillIndexForAgent("movie");
     expect(movieIndex).toMatch(/movie/);

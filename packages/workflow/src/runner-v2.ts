@@ -30,12 +30,13 @@ import { formatReportPushText, stampReplaceNotification } from "./notification-r
 import { shortDriveLabel } from "./storage-brands.js";
 import {
   episodeCodeFromFileName,
+  isDerivativeCutFileName,
   seasonEpisodeCodeFromFileName,
   parseVarietyIssueTag,
   varietyEpisodeCodeFromOfficialTitles,
   type OfficialEpisodeTitle,
 } from "./episode-code.js";
-import { tmdbKindForMediaType } from "./tmdb-enrichment.js";
+import { ensureTmdbSeasonEnrichmentForRun, tmdbKindForMediaType } from "./tmdb-enrichment.js";
 import {
   VARIETY_EXTRAS_SEASONS_SETTING_KEY,
   parseVarietySeasonKeys,
@@ -351,6 +352,10 @@ export function inferSeasonFileEpisodeCode(
    *  be read as S02E01 instead of being thrown away as misfiled. */
   priorSeasons?: readonly { seasonNumber: number; episodeCount: number }[],
 ): string | null {
+  // A clip/derivative filename (e.g. `Show·纯享版.S01E47.mkv`) is not a main
+  // episode even when its number can be shifted into this season. Guard before
+  // `explicitCode` because the executor may have already parsed the SxxEyy.
+  if (isDerivativeCutFileName(fileName)) return null;
   const seasonPrefix = `S${String(seasonNumber).padStart(2, "0")}`;
   // The file sits in this season's directory. The parser reports a season-less name
   // (`第3集`) as S01; it is this season's episode. A code naming another season — or
@@ -475,17 +480,21 @@ async function scanTouchedSeasonDrives(
   return results.filter((s): s is TouchedSeasonDriveScan => s !== null);
 }
 
-/** Official episode titles of one season, read from the persisted TMDB enrichment cache
- *  (no live TMDB call). They are what confirms a variety file name whose bare number
- *  cannot: `第3期上` → S04E05, while `第7期加更` stays unmapped. */
+/** Official episode titles of one season, read from the persisted TMDB enrichment cache.
+ *  On a cache miss (e.g. a brand-new title whose first acquisition finished before the
+ *  background warmer reached it) it fetches the season once and persists it, so variety
+ *  split names (`第1期上/下`) can still map to episode codes instead of leaving pointer-less
+ *  copies. They are what confirms a variety file name whose bare number cannot:
+ *  `第3期上` → S04E05, while `第7期加更` stays unmapped. */
 async function loadOfficialSeasonEpisodes(input: {
   repository: WorkflowRepository;
+  accountId?: string;
   title: MediaTitle;
   seasonNumber: number;
 }): Promise<OfficialEpisodeTitle[] | undefined> {
   if (input.title.type === "movie" || !input.repository.listTmdbEnrichments) return undefined;
-  try {
-    const rows = await input.repository.listTmdbEnrichments([
+  const readCached = async (): Promise<OfficialEpisodeTitle[] | undefined> => {
+    const rows = await input.repository.listTmdbEnrichments!([
       { tmdbKind: tmdbKindForMediaType(input.title.type), tmdbId: input.title.tmdbId },
     ]);
     const record = rows.find(
@@ -495,6 +504,17 @@ async function loadOfficialSeasonEpisodes(input: {
     const episodes = record && "seasonData" in record ? record.seasonData?.episodes : undefined;
     if (!episodes || episodes.length === 0) return undefined;
     return episodes.map((episode) => ({ episodeNumber: episode.episodeNumber, name: episode.name }));
+  };
+  try {
+    const cached = await readCached();
+    if (cached) return cached;
+    await ensureTmdbSeasonEnrichmentForRun({
+      repository: input.repository,
+      accountId: input.accountId ?? DEFAULT_ACCOUNT_ID,
+      tmdbId: input.title.tmdbId,
+      seasonNumber: input.seasonNumber,
+    });
+    return await readCached();
   } catch {
     return undefined;
   }
@@ -939,6 +959,7 @@ async function persistSingleSeason(input: {
     () =>
       loadOfficialSeasonEpisodes({
         repository: input.repository,
+        accountId,
         title: input.title,
         seasonNumber: seasonResult.season.seasonNumber,
       }),
@@ -1317,6 +1338,7 @@ export async function runSeriesInitializationV2AndPersist(
       () =>
         loadOfficialSeasonEpisodes({
           repository: input.repository,
+          accountId,
           title: input.title,
           seasonNumber: seasonResult.season.seasonNumber,
         }),
@@ -1489,6 +1511,7 @@ export async function runReplaceRequestV2AndPersist(
       () =>
         loadOfficialSeasonEpisodes({
           repository: input.repository,
+          accountId,
           title: input.title,
           seasonNumber: seasonResult.season.seasonNumber,
         }),
@@ -1545,6 +1568,19 @@ export async function runReplaceRequestV2AndPersist(
   const getLockScans = createLazySeasonScans(
     bridged.touchedTargetDrives,
     lock.season.seasonNumber,
+    () =>
+      loadOfficialSeasonEpisodes({
+        repository: input.repository,
+        accountId,
+        title: input.title,
+        seasonNumber: lock.season.seasonNumber,
+      }),
+    () =>
+      loadPriorSeasonEpisodeCounts({
+        repository: input.repository,
+        title: input.title,
+        seasonNumber: lock.season.seasonNumber,
+      }),
   );
   const lockPrimaryEpisodes = await resolvePrimaryDriveSeasonEpisodes({
     repository: input.repository,
@@ -1698,6 +1734,23 @@ export async function runStagingRecoveryV2AndPersist(
       touchedTargetDrives: bridged.touchedTargetDrives,
       runId,
       recordedAt: finishedAt,
+      getScans: createLazySeasonScans(
+        bridged.touchedTargetDrives,
+        seasonResult.season.seasonNumber,
+        () =>
+          loadOfficialSeasonEpisodes({
+            repository: input.repository,
+            accountId,
+            title: input.title,
+            seasonNumber: seasonResult.season.seasonNumber,
+          }),
+        () =>
+          loadPriorSeasonEpisodeCounts({
+            repository: input.repository,
+            title: input.title,
+            seasonNumber: seasonResult.season.seasonNumber,
+          }),
+      ),
       ...(bridged.originalFileNames ? { originalFileNames: bridged.originalFileNames } : {}),
       priorObtained: heldBefore(seasonResult.season.seasonNumber),
     });
@@ -1731,6 +1784,23 @@ export async function runStagingRecoveryV2AndPersist(
     touchedTargetDrives: bridged.touchedTargetDrives,
     runId: input.workflowRun.id,
     recordedAt: finishedAt,
+    getScans: createLazySeasonScans(
+      bridged.touchedTargetDrives,
+      lock.season.seasonNumber,
+      () =>
+        loadOfficialSeasonEpisodes({
+          repository: input.repository,
+          accountId,
+          title: input.title,
+          seasonNumber: lock.season.seasonNumber,
+        }),
+      () =>
+        loadPriorSeasonEpisodeCounts({
+          repository: input.repository,
+          title: input.title,
+          seasonNumber: lock.season.seasonNumber,
+        }),
+    ),
     ...(bridged.originalFileNames ? { originalFileNames: bridged.originalFileNames } : {}),
     priorObtained: heldBefore(lock.season.seasonNumber),
   });

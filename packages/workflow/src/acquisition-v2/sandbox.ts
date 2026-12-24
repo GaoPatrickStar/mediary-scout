@@ -247,6 +247,16 @@ const JEV_FLAG_NOISE_MIN_ROWS = 10;
 const JEV_FLAGS_SUPPRESSED_NOTE =
   "系统的片名预筛对这批候选里的大多数都拿不准是不是目标作品(长篇动画常见:字幕组的季号/总集数和 TMDB 对不上),所以本次没有逐条标 ⚠。请按标题自己判断。";
 
+/** A pack whose title itself says it is a clip/derivative edition (`纯享版`, `精编版`,
+ *  `速看版`, …) is not the main episode run. Keep the candidate visible (the agent
+ *  may still need it as a last resort) but make the warning impossible to miss. */
+const DERIVATIVE_CUT_TITLE_RE =
+  /(?:纯享版?|精编版?|剪辑版?|速看版?|解说版?|精彩片段|高能片段|cut版|clip版)/i;
+
+function derivativeCutTitleFlag(title: string): string {
+  return DERIVATIVE_CUT_TITLE_RE.test(title) ? " ⚠ 衍生/纯享剪辑，非正片" : "";
+}
+
 /** The tool-facing view of a snapshot: the ⚠ suffix rendered into each title (same as
  *  the 活期文档), the raw score map stripped (the agent judges titles, not numbers).
  *  Both read paths (searchResources and viewResourceSnapshot) go through here so the
@@ -260,7 +270,13 @@ function presentSnapshotForAgent(
   allDroppedWarning: string | undefined;
 } {
   const scores = snapshot.prefilterScores;
-  if (!scores) return { snapshot, legend: undefined, allDroppedWarning: undefined };
+  if (!scores) {
+    const candidates = snapshot.candidates.map((c) => {
+      const derivative = derivativeCutTitleFlag(c.title);
+      return derivative ? { ...c, title: `${c.title}${derivative}` } : c;
+    });
+    return { snapshot: { ...snapshot, candidates }, legend: undefined, allDroppedWarning: undefined };
+  }
   // The legend explains a ⚠ the agent can SEE. viewResourceSnapshot truncates its
   // rows, so a flag past the cut must not pull in a legend for a document that has
   // no flag in it. `visibleIndices` undefined = every row is shown (searchResources).
@@ -278,13 +294,19 @@ function presentSnapshotForAgent(
   const shownFlagged = shown.filter((flag) => flag !== "").length;
   if (shown.length >= JEV_FLAG_NOISE_MIN_ROWS && shownFlagged > shown.length / 2) {
     const { prefilterScores: _scores, prefilterDropped: _dropped, ...rest } = snapshot;
-    return { snapshot: rest, legend: JEV_FLAGS_SUPPRESSED_NOTE, allDroppedWarning: undefined };
+    const candidates = rest.candidates.map((c) => {
+      const derivative = derivativeCutTitleFlag(c.title);
+      return derivative ? { ...c, title: `${c.title}${derivative}` } : c;
+    });
+    return { snapshot: { ...rest, candidates }, legend: JEV_FLAGS_SUPPRESSED_NOTE, allDroppedWarning: undefined };
   }
   let flagged = 0;
   const candidates = snapshot.candidates.map((c, index) => {
     const flag = flags[index]!;
+    const derivative = derivativeCutTitleFlag(c.title);
     if (flag && (visibleIndices === undefined || visibleIndices.has(index))) flagged += 1;
-    return flag ? { ...c, title: `${c.title}${flag}` } : c;
+    const suffix = `${derivative}${flag}`;
+    return suffix ? { ...c, title: `${c.title}${suffix}` } : c;
   });
   // Both prefilter fields are stripped: the agent judges titles, not numbers, and the
   // drop count only ever reaches it through the all-dropped warning below.

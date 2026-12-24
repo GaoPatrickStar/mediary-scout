@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_ACCOUNT_ID,
   InMemoryWorkflowRepository,
@@ -10,6 +10,7 @@ import {
   TmdbNotFoundError,
   createSqliteWorkflowRepository,
   decodeTmdbEnrichmentRow,
+  ensureTmdbSeasonEnrichmentForRun,
   isTmdbEnrichmentFresh,
   mapTmdbSeriesStatusToEmby,
   warmLibraryTmdbEnrichment,
@@ -740,5 +741,52 @@ describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progres
     });
     expect(seasonRefreshCalls).toBe(1);
     expect(res2.fetched).toBe(1);
+  });
+});
+
+describe("ensureTmdbSeasonEnrichmentForRun", () => {
+  it("fetches and persists a missing season's official episodes, then serves later calls from cache", async () => {
+    const repo = new InMemoryWorkflowRepository();
+    await repo.setAccountSetting(DEFAULT_ACCOUNT_ID, "tmdb_api_key", "0123456789abcdef0123456789abcdef");
+    let calls = 0;
+    vi.stubGlobal("fetch", async (url: string) => {
+      calls += 1;
+      expect(String(url)).toContain("/tv/344809/season/1");
+      return new Response(
+        JSON.stringify({
+          season_number: 1,
+          name: "第 1 季",
+          episodes: [
+            { episode_number: 1, name: "第1期上：拆家大作战", air_date: "2026-12-06" },
+            { episode_number: 2, name: "第1期下：五哈改造家", air_date: "2026-12-07" },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    try {
+      await ensureTmdbSeasonEnrichmentForRun({
+        repository: repo,
+        accountId: DEFAULT_ACCOUNT_ID,
+        tmdbId: 344809,
+        seasonNumber: 1,
+        env: {},
+      });
+      const cached = await repo.getTmdbEnrichment({ tmdbKind: "tv", tmdbId: 344809, seasonNumber: 1 });
+      expect(cached && "seasonData" in cached ? cached.seasonData?.episodes.map((e) => e.name) : []).toEqual([
+        "第1期上：拆家大作战",
+        "第1期下：五哈改造家",
+      ]);
+      await ensureTmdbSeasonEnrichmentForRun({
+        repository: repo,
+        accountId: DEFAULT_ACCOUNT_ID,
+        tmdbId: 344809,
+        seasonNumber: 1,
+        env: {},
+      });
+      expect(calls).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

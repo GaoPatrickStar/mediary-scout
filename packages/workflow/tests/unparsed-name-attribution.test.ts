@@ -59,6 +59,12 @@ describe("inferSeasonFileEpisodeCode — attribution-only reading of a file name
       { seasonNumber: 1, episodeCount: 23 },
       { seasonNumber: 2, episodeCount: 23 },
     ], "S03E01"],
+    // A 纯享版 clip pack is not the main episode even when its S01E47 number
+    // would shift into Season 3. Same guard for an executor-parsed explicit code.
+    ["喜人奇妙夜·纯享版.2024.S01E47.2160p.WEB-DL.HQ.H.265.mkv", 3, [
+      { seasonNumber: 1, episodeCount: 23 },
+      { seasonNumber: 2, episodeCount: 23 },
+    ], null],
     // 真正串季（集号 ≤ 前几季总集数）仍然不认。
     ["Show.S01E05.mkv", 2, [{ seasonNumber: 1, episodeCount: 23 }], null],
     // 写成同一季还是照旧。
@@ -73,6 +79,21 @@ describe("inferSeasonFileEpisodeCode — attribution-only reading of a file name
       ).toBe(expected);
     },
   );
+
+  it("rejects a 纯享版 clip even when the executor supplied an explicit code", () => {
+    expect(
+      inferSeasonFileEpisodeCode(
+        "喜人奇妙夜·纯享版.2024.S01E47.2160p.WEB-DL.HQ.H.265.mkv",
+        3,
+        "S01E47",
+        undefined,
+        [
+          { seasonNumber: 1, episodeCount: 23 },
+          { seasonNumber: 2, episodeCount: 23 },
+        ],
+      ),
+    ).toBeNull();
+  });
 });
 
 const tvTitle = { id: "tmdb_tv_297253", tmdbId: 297253, type: "tv", title: "伟大的长征", year: 2026, aliases: [] } as unknown as MediaTitle;

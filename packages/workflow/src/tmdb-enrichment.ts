@@ -15,7 +15,13 @@ import type {
   TmdbEnrichmentRecord,
 } from "./domain.js";
 import type { WorkflowRepository } from "./repository.js";
-import { TmdbNotFoundError, type TmdbMetadataProvider } from "./tmdb-provider.js";
+import {
+  createTmdbMetadataProvider,
+  TMDB_DIRECT_BASE_URL,
+  TmdbNotFoundError,
+  type TmdbAccess,
+  type TmdbMetadataProvider,
+} from "./tmdb-provider.js";
 
 export const TMDB_MOVIE_ENRICHMENT_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days (movies are effectively static)
 export const TMDB_ENDED_TV_ENRICHMENT_TTL_MS = 60 * 24 * 60 * 60 * 1000; // 60 days (ended TV & completed seasons)
@@ -311,6 +317,82 @@ export class TmdbEnrichmentCoordinator {
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
+  }
+}
+
+export const TMDB_API_KEY_SETTING_KEY = "tmdb_api_key";
+export const DEFAULT_TMDB_PROXY_BASE_URL = "https://tmdb-proxy.mediaryscout.app";
+
+/** Resolve TMDB accesses from account/instance settings + env, in the same order as
+ *  the web runtime: the account's own key → instance setting → env token → public proxy. */
+export async function resolveTmdbAccesses(input: {
+  repository: Pick<WorkflowRepository, "getSetting"> & Partial<Pick<WorkflowRepository, "getAccountSetting">>;
+  accountId?: string;
+  env?: NodeJS.ProcessEnv;
+}): Promise<TmdbAccess[]> {
+  const env = input.env ?? process.env;
+  const accesses: TmdbAccess[] = [];
+  let userKey: string | undefined;
+  if (input.accountId && input.repository.getAccountSetting) {
+    userKey = (await input.repository.getAccountSetting(input.accountId, TMDB_API_KEY_SETTING_KEY))?.trim() || undefined;
+  }
+  if (!userKey) {
+    userKey = (await input.repository.getSetting(TMDB_API_KEY_SETTING_KEY))?.trim() || undefined;
+  }
+  if (userKey) {
+    accesses.push({ baseURL: TMDB_DIRECT_BASE_URL, readToken: userKey });
+  }
+  const envToken = env.TMDB_READ_TOKEN?.trim();
+  if (envToken) {
+    accesses.push({ baseURL: TMDB_DIRECT_BASE_URL, readToken: envToken });
+  }
+  const proxyBase = env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL;
+  accesses.push({ baseURL: proxyBase });
+  return accesses;
+}
+
+const seasonEnrichmentCoordinator = new TmdbEnrichmentCoordinator();
+
+/** Ensure one TV season's persisted enrichment (official episode titles) exists before a
+ *  workflow's post-processing maps file names to episodes. A new title's cache entry can be
+ *  missing at the end of its first acquisition; without the official titles, variety split
+ *  names (`第1期上/下`) stay unmapped and `episode_copies` is written with empty file ids —
+ *  the season then stays invisible in Virtual Emby until a later backfill.
+ *  Best-effort: any failure (no provider, TMDB down) keeps the previous cache-only behavior. */
+export async function ensureTmdbSeasonEnrichmentForRun(input: {
+  repository: WorkflowRepository;
+  accountId?: string;
+  tmdbId: number;
+  seasonNumber: number;
+  env?: NodeJS.ProcessEnv;
+}): Promise<void> {
+  if (!input.repository.getTmdbEnrichment || !input.repository.upsertTmdbEnrichment) return;
+  if (!Number.isInteger(input.tmdbId) || input.tmdbId <= 0 || !Number.isInteger(input.seasonNumber) || input.seasonNumber <= 0) {
+    return;
+  }
+  const target: TmdbEnrichmentTarget = {
+    tmdbKind: "tv",
+    tmdbId: input.tmdbId,
+    seasonNumber: input.seasonNumber,
+  };
+  const existing = await input.repository.getTmdbEnrichment(target).catch(() => null);
+  if (existing && "seasonData" in existing && (existing.seasonData?.episodes.length ?? 0) > 0) {
+    return;
+  }
+  try {
+    const accesses = await resolveTmdbAccesses({
+      repository: input.repository,
+      ...(input.accountId ? { accountId: input.accountId } : {}),
+      ...(input.env ? { env: input.env } : {}),
+    });
+    if (accesses.length === 0) return;
+    await seasonEnrichmentCoordinator.ensureOne({
+      repository: input.repository,
+      getProvider: async () => createTmdbMetadataProvider(accesses),
+      target,
+    });
+  } catch {
+    // Cache-only fallback: the run still persists; the backfill repairs pointer-less copies.
   }
 }
 

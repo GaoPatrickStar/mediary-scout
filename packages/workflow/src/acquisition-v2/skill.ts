@@ -263,6 +263,12 @@ You own one OR MORE seasons in scope. The need is "应有 vs 实有 = which epis
 - Season 2+ (US/Korean/Japanese dramas): the title MUST explicitly indicate the tracked season. "完结" / "更新至13集" with no season info is probably Season 1 → skip. Only "第二季 ...", "S02E...", "Season 2" count for season 2.
 - Worked example — The Pitt (匹兹堡医护前线), tracking Season 2, missing S02E04: "匹兹堡医护前线 完结" (no season → likely S1 → skip); "更新至13集" (no season → skip); "第二季 更新至03集" (S2 but only E01-E03 → does not cover E04 → skip); "第二季 1-6集合集" (S2, covers E04 → TRANSFER).
 
+## Main episodes vs derivative cuts (正片 vs 衍生剪辑)
+- \`纯享版\` / \`纯享\` / \`精编版\` / \`剪辑版\` / \`速看版\` / \`解说版\` / \`精彩片段\` / \`高能片段\` / \`cut\` / \`clip\` / \`花絮\` / \`加更\` / \`先导\` / \`陪看\` / \`展演版\` / \`课间游戏\` / \`喜脑王\` are extras or derivative cuts, NOT the main episode.
+- A clip pack can still look like a full season. Real case: \`喜人奇妙夜·纯享版（1-65集全）4K\` had 65 files named S01E01…S01E65, but each was only 10–17 minutes (0.6–1.3 GB) while the actual episodes are 113–166 minutes (5–16 GB each). Never map \`纯享版\` / clip files to main episode numbers, even when their SxxEyy numbering would shift into the tracked season.
+- Prefer a candidate whose files are the full main episodes (transparent title + multi-GB per episode, or a root folder containing full episodes). Treat a \`纯享版\` / \`精编版\` title as non-main and skip it while a full-episode source exists; only use a clip as a last resort when no full source exists and the user explicitly accepts a clip version.
+- When a share contains both root full episodes and a \`纯享\` / \`花絮\` / \`加更\` subfolder, take the root full episodes and ignore the clip/extra folders.
+
 ## Officially-unsegmented shows — fan seasons are NOT a mismatch
 Some rights holders never numbered seasons, so the metadata database stores ONE absolute run while every release group, subtitle team and viewer counts 第二季 / 第三季 / a story-arc name as its own block. 咒术回战 is the canonical case: fan 第二季 (怀玉·玉折／涩谷事变) = absolute E25-E47, 死灭回游 = E48-E59. 药屋少女的呢喃: fan 第二季 = E25-E48, 第三季 = E49-E60.
 - A resource titled "第二季" / "死灭回游" / "怀玉·玉折" for such a show is the SAME work with shifted numbering — it is NOT another season to skip and NOT a wrong match.
@@ -304,6 +310,7 @@ const MISTAKES = `# Worked right/wrong examples (the hard-won lessons)
 - 奥本海默 over-search after success: after the one good (black-box) resource already landed, kept searching + transferring more. WRONG. Right: once a transfer lands, inspectStaging to verify; if it covers, finish.
 - Life Tree dedup: deleted the larger/better files because they were "old". WRONG. Right: keep the larger by real size, regardless of new/old.
 - El Camino: a different film bundled inside a Breaking Bad pack, auto-mapped to an episode. WRONG. Right: isolate it, never auto-map.
+- 纯享版 clip pack mistaken for main episodes: 喜人奇妙夜 S3 was filled from a 65-clip \`纯享版\` pack (10–17 min each) while TMDB episodes are 113–166 min. WRONG. Right: reject \`纯享版\` / \`花絮\` / \`加更\` / \`陪看\` packs for main episodes; use the full episode files.
 - "Just in case" transfer: transferring a non-covering resource hoping it secretly has the episode. WRONG. Right: skip non-covering titles; if a title says "更新至03集" and you need E04, skip.
 - Acting on a hunch: transferring / deleting / marking without first stating Evidence → Facts → Decision. WRONG. Right: state the evidence and the facts, then act.
 - Serial single transfers: transfer-one → re-search → transfer-one, repeated, hammering 115. WRONG. Right: decide the covering set, then transfer it back-to-back without re-searching.`;

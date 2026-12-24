@@ -40,6 +40,8 @@ describe("episodeCodeFromFileName", () => {
       "Show.Trailer.2026.2160p.mkv",
       "仙逆 第01集花絮.mp4",
       "仙逆 02 预告.mp4",
+      "喜人奇妙夜·纯享版.2024.S01E47.2160p.WEB-DL.HQ.H.265.mkv",
+      "哈哈哈哈哈 S01E01 加更版.mkv",
     ]) {
       expect(episodeCodeFromFileName(extra), extra).toBeNull();
       expect(seasonEpisodeCodeFromFileName(extra, 1), extra).toBeNull();

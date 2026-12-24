@@ -356,6 +356,24 @@ describe("viewResourceSnapshot renders the Jev uncertainty flag", () => {
   });
 });
 
+describe("viewResourceSnapshot flags derivative clip packs", () => {
+  it("marks 纯享版/精编版 candidates as non-main episodes while leaving full packs alone", async () => {
+    const sandbox = await createTestSandbox(
+      ["喜人奇妙夜·纯享版（1-65集全）4K", "喜人奇妙夜 第三季 全4集 正片", "喜人奇妙夜 第3季 精编版"],
+      "喜人奇妙夜",
+    );
+    await sandbox.primeRawSnapshot("喜人奇妙夜");
+    const doc = sandbox.viewResourceSnapshot().document;
+    expect(doc).toContain("[c0] 喜人奇妙夜·纯享版（1-65集全）4K ⚠ 衍生/纯享剪辑，非正片 · 画质");
+    expect(doc).toContain("[c1] 喜人奇妙夜 第三季 全4集 正片 · 画质");
+    expect(doc).toContain("[c2] 喜人奇妙夜 第3季 精编版 ⚠ 衍生/纯享剪辑，非正片 · 画质");
+
+    const searched = await sandbox.searchResources("喜人奇妙夜");
+    expect(searched.snapshot!.candidates[0]!.title).toContain("⚠ 衍生/纯享剪辑，非正片");
+    expect(searched.snapshot!.candidates[1]!.title).not.toContain("⚠");
+  });
+});
+
 /** The production chain, no hand-stamped V2 fields: a domain ResourceProvider →
  *  JevPrefilterProvider → RealResourceProviderV2 → TaskSandbox. Both seam tests build
  *  their sandbox here so a boundary that stops carrying the flag fails both at once. */
