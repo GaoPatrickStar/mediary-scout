@@ -33,6 +33,8 @@ export * from "./replace-request.js";
 export * from "./jev-client.js";
 export * from "./jev-prefilter-provider.js";
 export * from "./tmdb-provider.js";
+export * from "./tmdb-chinese-title.js";
+export * from "./external-id-lookup.js";
 export * from "./tmdb-enrichment.js";
 export * from "./subtitle-provider.js";
 export * from "./local-subtitles.js";

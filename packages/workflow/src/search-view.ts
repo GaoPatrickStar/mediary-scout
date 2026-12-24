@@ -1,5 +1,6 @@
 import { isMovieUnreleased } from "./domain.js";
 import type { EpisodeState, MediaType, TrackedSeason, WorkflowKind } from "./domain.js";
+import { parseExternalIdQuery } from "./external-id-lookup.js";
 import type { WorkflowRepository } from "./repository.js";
 import { normalizeScope, type ScopeArg } from "./workflow-scope.js";
 
@@ -229,7 +230,12 @@ export async function getSearchPageView(input: {
         providerError: describeError(error),
       };
     }
-    await input.cache.set(query, candidates);
+    // Do not cache empty results for explicit external ID queries (Douban / Bangumi /
+    // TMDB / IMDb / TVDB): a transient external fetch failure must remain immediately
+    // retryable instead of sticking in the 6h durable search cache.
+    if (candidates.length > 0 || parseExternalIdQuery(query) === null) {
+      await input.cache.set(query, candidates);
+    }
   }
 
   // Nothing found for what the user typed. Two common causes are NOT "the work
@@ -239,7 +245,10 @@ export async function getSearchPageView(input: {
   // resolution costs one web search plus one model call, so it runs only after —
   // and its ANSWER is cached, because this page re-renders every five seconds
   // while an acquisition runs.
-  if (candidates.length === 0) {
+  //
+  // Explicit external IDs (tmdb:..., tt..., tvdb:..., douban:..., bangumi:...,
+  // or direct URLs) must NEVER fall back to suffix-stripping or LLM guessing.
+  if (candidates.length === 0 && parseExternalIdQuery(query) === null) {
     const interpreted = await interpretUnfoundQuery(query, input);
     if (interpreted) {
       interpretedQuery = interpreted;

@@ -25,6 +25,22 @@ export function filterLibraryEntries<T extends { title: string }>(entries: T[], 
   return entries.filter((entry) => entry.title.toLowerCase().includes(needle));
 }
 
+const SUB_CATEGORY_ORDER: Readonly<Record<"movie" | "tv" | "anime", readonly string[]>> = {
+  movie: ["华语电影", "日韩电影", "外语电影", "动画电影", "纪录片"],
+  tv: ["国产剧", "日韩剧", "欧美剧", "综艺", "纪录片", "儿童", "其他剧集"],
+  anime: ["国漫", "日番", "韩漫", "欧美动漫", "其他动漫"],
+};
+
+function categoryHref(
+  storageId: string | undefined,
+  mediaType: "movie" | "tv" | "anime" | undefined,
+  filter: "all" | "complete" | "tracking" | "partial" | undefined,
+  subCategory?: string | undefined,
+): string {
+  const base = `${workspaceBasePath(storageId)}?tab=library&type=${mediaType}&filter=${filter ?? "all"}`;
+  return subCategory ? `${base}&cat=${encodeURIComponent(subCategory)}` : base;
+}
+
 export function LibraryQuickFind({
   wallEntries,
   inProgressTitles,
@@ -32,14 +48,17 @@ export function LibraryQuickFind({
   mode,
   mediaType,
   filter,
+  subCategory,
 }: {
   wallEntries: LibraryWallEntry[];
   inProgressTitles: InProgressTitle[];
   storageId?: string | undefined;
-  /** "home"=分类行总览；"category"=单分类页（与 filter 叠加） */
+  /** "home"=分类行总览；"category"=单分类页（与 filter / subCategory 叠加） */
   mode: "home" | "category";
   mediaType?: "movie" | "tv" | "anime" | undefined;
   filter?: "all" | "complete" | "tracking" | "partial" | undefined;
+  /** 细粒度展示分类筛选（国产剧 / 日韩剧 / 欧美剧 / 国漫 / 日番 / 华语电影 / 外语电影等）。 */
+  subCategory?: string | undefined;
 }): JSX.Element {
   const router = useRouter();
   const [query, setQuery] = useState("");
@@ -52,14 +71,35 @@ export function LibraryQuickFind({
     inputRef.current?.focus();
   };
 
-  // category 模式：先按现有 filter（complete/tracking/partial）过滤，再按 query 过滤。
+  // category 模式：统计当前大类下实际存在的细分分类（按固定顺序展示，有条目的才出现）。
+  const subCategoryCounts = new Map<string, number>();
+  if (mode === "category" && mediaType) {
+    for (const entry of wallEntries) {
+      if (entry.type !== mediaType || !entry.subCategory) continue;
+      if (filter === "complete" && entry.state !== "complete") continue;
+      if (filter === "tracking" && entry.state !== "tracking") continue;
+      if (filter === "partial" && entry.state !== "partial") continue;
+      subCategoryCounts.set(entry.subCategory, (subCategoryCounts.get(entry.subCategory) ?? 0) + 1);
+    }
+  }
+  const availableSubCategories: Array<{ label: string; count: number }> =
+    mode === "category" && mediaType
+      ? SUB_CATEGORY_ORDER[mediaType]
+          .filter((label) => (subCategoryCounts.get(label) ?? 0) > 0)
+          .map((label) => ({ label, count: subCategoryCounts.get(label) ?? 0 }))
+      : [];
+  const activeSubCategory =
+    subCategory && availableSubCategories.some((c) => c.label === subCategory) ? subCategory : undefined;
+
+  // category 模式：先按现有 filter（complete/tracking/partial）与细分分类过滤，再按 query 过滤。
   const scopedWall =
     mode === "category"
       ? wallEntries.filter((entry) => {
           if (mediaType && entry.type !== mediaType) return false;
-          if (filter === "complete") return entry.state === "complete";
-          if (filter === "tracking") return entry.state === "tracking";
-          if (filter === "partial") return entry.state === "partial";
+          if (filter === "complete" && entry.state !== "complete") return false;
+          if (filter === "tracking" && entry.state !== "tracking") return false;
+          if (filter === "partial" && entry.state !== "partial") return false;
+          if (activeSubCategory && entry.subCategory !== activeSubCategory) return false;
           return true;
         })
       : wallEntries;
@@ -141,32 +181,53 @@ export function LibraryQuickFind({
         </p>
       ) : null}
       {mode === "category" ? (
-        <div style={{ marginBottom: 16, display: "flex", gap: 8 }}>
-          <Link
-            className={`filter-pill ${filter === "all" ? "is-active" : ""}`}
-            href={`${workspaceBasePath(storageId)}?tab=library&type=${mediaType}&filter=all`}
-          >
-            全部
-          </Link>
-          <Link
-            className={`filter-pill ${filter === "complete" ? "is-active" : ""}`}
-            href={`${workspaceBasePath(storageId)}?tab=library&type=${mediaType}&filter=complete`}
-          >
-            已完结
-          </Link>
-          <Link
-            className={`filter-pill ${filter === "tracking" ? "is-active" : ""}`}
-            href={`${workspaceBasePath(storageId)}?tab=library&type=${mediaType}&filter=tracking`}
-          >
-            追更中
-          </Link>
-          <Link
-            className={`filter-pill ${filter === "partial" ? "is-active" : ""}`}
-            href={`${workspaceBasePath(storageId)}?tab=library&type=${mediaType}&filter=partial`}
-          >
-            有缺集
-          </Link>
-        </div>
+        <>
+          <div style={{ marginBottom: availableSubCategories.length > 0 ? 10 : 16, display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <Link
+              className={`filter-pill ${filter === "all" ? "is-active" : ""}`}
+              href={categoryHref(storageId, mediaType, "all", activeSubCategory)}
+            >
+              全部
+            </Link>
+            <Link
+              className={`filter-pill ${filter === "complete" ? "is-active" : ""}`}
+              href={categoryHref(storageId, mediaType, "complete", activeSubCategory)}
+            >
+              已完结
+            </Link>
+            <Link
+              className={`filter-pill ${filter === "tracking" ? "is-active" : ""}`}
+              href={categoryHref(storageId, mediaType, "tracking", activeSubCategory)}
+            >
+              追更中
+            </Link>
+            <Link
+              className={`filter-pill ${filter === "partial" ? "is-active" : ""}`}
+              href={categoryHref(storageId, mediaType, "partial", activeSubCategory)}
+            >
+              有缺集
+            </Link>
+          </div>
+          {availableSubCategories.length > 0 ? (
+            <div style={{ marginBottom: 16, display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <Link
+                className={`filter-pill ${!activeSubCategory ? "is-active" : ""}`}
+                href={categoryHref(storageId, mediaType, filter)}
+              >
+                全部分类
+              </Link>
+              {availableSubCategories.map((cat) => (
+                <Link
+                  key={cat.label}
+                  className={`filter-pill ${activeSubCategory === cat.label ? "is-active" : ""}`}
+                  href={categoryHref(storageId, mediaType, filter, cat.label)}
+                >
+                  {cat.label} {cat.count}
+                </Link>
+              ))}
+            </div>
+          ) : null}
+        </>
       ) : null}
       {totalCount === 0 && query.trim() !== "" ? (
         <div className="quiet-state compact">

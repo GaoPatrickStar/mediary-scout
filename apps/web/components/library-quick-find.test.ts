@@ -388,4 +388,29 @@ describe("LibraryQuickFind — category 模式与 filter 叠加", () => {
     expect(markup).toContain("没找到『黄泉』");
     expect(markup).toContain("/w/d1?tab=library&amp;type=tv&amp;filter=tracking");
   });
+
+  it("category 模式按 subCategory 渲染细分分类筛选并叠加过滤", () => {
+    const p: Props = {
+      wallEntries: [
+        entry({ tmdbId: 401, title: "庆余年", type: "tv", subCategory: "国产剧", state: "complete" }),
+        entry({ tmdbId: 402, title: "熊家餐馆", type: "tv", subCategory: "欧美剧", state: "complete" }),
+        entry({ tmdbId: 403, title: "黑暗荣耀", type: "tv", subCategory: "日韩剧", state: "complete" }),
+      ],
+      inProgressTitles: [],
+      storageId: "d1",
+      mode: "category",
+      mediaType: "tv",
+      filter: "all",
+      subCategory: "欧美剧",
+    };
+    const markup = html(p);
+    expect(markup).toContain("全部分类");
+    expect(markup).toContain("国产剧 1");
+    expect(markup).toContain("日韩剧 1");
+    expect(markup).toContain("欧美剧 1");
+    expect(markup).toContain("熊家餐馆");
+    expect(markup).not.toContain("庆余年");
+    expect(markup).not.toContain("黑暗荣耀");
+    expect(markup).toContain(`cat=${encodeURIComponent("欧美剧")}`);
+  });
 });

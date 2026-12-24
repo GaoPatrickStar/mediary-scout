@@ -29,7 +29,7 @@ import {
 } from "../lib/workflow-runtime";
 import { resolveConnectNoticeConditions } from "../lib/connect-notice-server";
 import { shouldShowConnectNotice } from "../lib/connect-notice";
-import { showHref } from "@media-track/workflow";
+import { normalizeCategoryAlias, showHref } from "@media-track/workflow";
 import type { SearchCandidateCard, TrackedSeasonState } from "@media-track/workflow";
 
 /** Workspace base path: "/" is the account's primary drive, "/w/<id>" a
@@ -91,6 +91,8 @@ async function HomeSurface({
   const tabParam = stringParam(params.tab);
   const mediaType = stringParam(params.type) || "all";
   const filter = stringParam(params.filter) || "all";
+  const rawSubCategory = stringParam(params.cat);
+  const subCategory = rawSubCategory ? (normalizeCategoryAlias(rawSubCategory) ?? rawSubCategory) : undefined;
   const trendingParam = stringParam(params.trending);
   const activeTrending: TrendingKind =
     trendingParam === "tv" ? "tv" : trendingParam === "anime" ? "anime" : "movie";
@@ -155,7 +157,12 @@ async function HomeSurface({
           <>
             <DemoSessionLibrary />
             <Suspense fallback={<LibrarySurfaceSkeleton />}>
-              <LibrarySurface mediaType={mediaType} filter={filter} storageId={storageId} />
+              <LibrarySurface
+                mediaType={mediaType}
+                filter={filter}
+                subCategory={subCategory}
+                storageId={storageId}
+              />
             </Suspense>
           </>
         )}
@@ -473,7 +480,17 @@ function CandidateCard({
   );
 }
 
-async function LibrarySurface({ mediaType, filter, storageId }: { mediaType: string; filter: string; storageId?: string | undefined }) {
+async function LibrarySurface({
+  mediaType,
+  filter,
+  subCategory,
+  storageId,
+}: {
+  mediaType: string;
+  filter: string;
+  subCategory?: string | undefined;
+  storageId?: string | undefined;
+}) {
   const [rawWall, inProgress] = await Promise.all([getLibraryWall(storageId), getInProgressTitles(storageId)]);
   const inProgressIds = new Set(inProgress.map((title) => title.tmdbId));
   // A title still being fetched shows as a 获取中 placeholder, not (yet) a card.
@@ -519,6 +536,7 @@ async function LibrarySurface({ mediaType, filter, storageId }: { mediaType: str
           mode={category ? "category" : "home"}
           mediaType={category ?? undefined}
           filter={filter === "complete" || filter === "tracking" || filter === "partial" ? filter : "all"}
+          subCategory={subCategory}
         />
       </section>
       {isNonOwner ? <FamilySharedLibrarySection isOwner={false} compactWhenNone /> : null}
