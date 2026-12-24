@@ -11,6 +11,20 @@ import type {
 import { classifyMediaType } from "./media-classification.js";
 import { clampSeasonToLayout } from "./acquisition-v2/season-layout.js";
 import type { MediaSearchCandidate, MediaSearchProvider } from "./search-view.js";
+import {
+  resolveLocalizedTmdbTitle,
+  titleNeedsChineseLocalization,
+  type TmdbAlternativeTitle,
+  type TmdbTranslation,
+} from "./tmdb-chinese-title.js";
+import {
+  parseExternalIdQuery,
+  resolveBangumiSubjectHint,
+  resolveDoubanSubjectHint,
+  type ExternalIdQuery,
+  type ExternalSubjectHint,
+  type ExternalTextFetch,
+} from "./external-id-lookup.js";
 
 /** Refine a TV details record into tv/anime by genre + origin. */
 function tvMediaType(details: TmdbTvDetails): MediaType {
@@ -192,6 +206,10 @@ export interface TmdbMetadataProviderOptions {
 export interface TmdbSearchProviderOptions extends TmdbMetadataProviderOptions {
   maxResults?: number;
   tvDetailsLimit?: number;
+  /** Optional custom HTTP text fetcher for Douban / Bangumi ID resolution (tests). */
+  externalFetchText?: ExternalTextFetch;
+  /** Optional Bangumi Bearer token for higher API rate limits. */
+  bangumiAccessToken?: string;
 }
 
 export interface TvTrackingTargetInput {
@@ -236,6 +254,7 @@ interface TmdbTvDetails {
   }>;
   genres: number[];
   origin_country: string[];
+  localized_aliases?: string[];
 }
 
 interface TmdbSeasonDetails {
@@ -278,6 +297,7 @@ interface TmdbMovieDetails {
   backdrop_path: string | null;
   genres: number[];
   origin_country: string[];
+  localized_aliases?: string[];
 }
 
 export class TmdbMetadataProvider {
@@ -298,6 +318,7 @@ export class TmdbMetadataProvider {
     return parseTvDetails(
       await this.get(`tv/${tmdbId}`, {
         language: this.language,
+        append_to_response: "alternative_titles,translations",
       }),
     );
   }
@@ -327,7 +348,12 @@ export class TmdbMetadataProvider {
   }
 
   async getMovieDetails(tmdbId: number): Promise<TmdbMovieDetails> {
-    return parseMovieDetails(await this.get(`movie/${tmdbId}`, { language: this.language }));
+    return parseMovieDetails(
+      await this.get(`movie/${tmdbId}`, {
+        language: this.language,
+        append_to_response: "alternative_titles,translations",
+      }),
+    );
   }
 
   async getMovieEnrichment(tmdbId: number): Promise<TmdbTitleEnrichment> {
@@ -367,6 +393,8 @@ export class TmdbSearchProvider implements MediaSearchProvider {
   private readonly deadAccesses = new Set<string>();
   private readonly maxResults: number;
   private readonly tvDetailsLimit: number;
+  private readonly externalFetchText?: ExternalTextFetch;
+  private readonly bangumiAccessToken?: string;
 
   constructor(options: TmdbSearchProviderOptions) {
     this.accesses = resolveAccesses(options);
@@ -374,6 +402,12 @@ export class TmdbSearchProvider implements MediaSearchProvider {
     this.fetchJson = options.fetchJson ?? defaultFetchJson;
     this.maxResults = options.maxResults ?? 10;
     this.tvDetailsLimit = options.tvDetailsLimit ?? this.maxResults;
+    if (options.externalFetchText) {
+      this.externalFetchText = options.externalFetchText;
+    }
+    if (options.bangumiAccessToken) {
+      this.bangumiAccessToken = options.bangumiAccessToken;
+    }
   }
 
   async searchMedia(input: { query: string }): Promise<MediaSearchCandidate[]> {
@@ -382,19 +416,175 @@ export class TmdbSearchProvider implements MediaSearchProvider {
       return [];
     }
 
+    const externalId = parseExternalIdQuery(query);
+    if (externalId) {
+      return this.searchByExternalId(externalId);
+    }
+
     const response = await this.get("search/multi", {
       query,
       include_adult: "false",
       language: this.language,
       page: "1",
     });
-    const results = parseSearchResults(response).slice(0, this.maxResults);
+    return this.buildCandidatesFromSearchResults(parseSearchResults(response).slice(0, this.maxResults));
+  }
+
+  private async searchByExternalId(ext: ExternalIdQuery): Promise<MediaSearchCandidate[]> {
+    if (ext.source === "tmdb") {
+      return this.lookupByTmdbId(Number(ext.id), ext.mediaHint);
+    }
+    if (ext.source === "imdb") {
+      return this.lookupByTmdbFind(ext.id, "imdb_id", ext.mediaHint);
+    }
+    if (ext.source === "tvdb") {
+      return this.lookupByTmdbFind(ext.id, "tvdb_id", ext.mediaHint);
+    }
+    if (ext.source === "douban") {
+      const hint = await resolveDoubanSubjectHint(ext.id, {
+        ...(this.externalFetchText ? { fetchText: this.externalFetchText } : {}),
+      });
+      return hint ? this.resolveExternalSubjectHint(hint) : [];
+    }
+    if (ext.source === "bangumi") {
+      const hint = await resolveBangumiSubjectHint(ext.id, {
+        ...(this.externalFetchText ? { fetchText: this.externalFetchText } : {}),
+        ...(this.bangumiAccessToken ? { accessToken: this.bangumiAccessToken } : {}),
+      });
+      return hint ? this.resolveExternalSubjectHint(hint) : [];
+    }
+    return [];
+  }
+
+  private async lookupByTmdbId(
+    tmdbId: number,
+    mediaHint?: "movie" | "tv",
+  ): Promise<MediaSearchCandidate[]> {
+    if (!Number.isSafeInteger(tmdbId) || tmdbId <= 0) return [];
+    const types: Array<"tv" | "movie"> =
+      mediaHint === "movie" ? ["movie"] : mediaHint === "tv" ? ["tv"] : ["tv", "movie"];
+
+    const settled = await Promise.allSettled(
+      types.map(async (type): Promise<MediaSearchCandidate | null> => {
+        try {
+          if (type === "tv") {
+            const details = await this.getTvDetails(tmdbId);
+            return tvDetailsToSearchCandidate(details);
+          }
+          const details = await this.getMovieDetails(tmdbId);
+          return movieDetailsToSearchCandidate(details);
+        } catch (error) {
+          if (error instanceof TmdbNotFoundError) return null;
+          throw error;
+        }
+      }),
+    );
+
+    const candidates: MediaSearchCandidate[] = [];
+    let firstFatalError: unknown = null;
+    for (const entry of settled) {
+      if (entry.status === "fulfilled") {
+        if (entry.value) candidates.push(entry.value);
+      } else if (firstFatalError === null) {
+        firstFatalError = entry.reason;
+      }
+    }
+    if (candidates.length === 0 && firstFatalError !== null) {
+      throw firstFatalError;
+    }
+    return candidates;
+  }
+
+  private async lookupByTmdbFind(
+    externalId: string,
+    externalSource: "imdb_id" | "tvdb_id",
+    mediaHint?: "movie" | "tv",
+  ): Promise<MediaSearchCandidate[]> {
+    const raw = await this.get(`find/${encodeURIComponent(externalId)}`, {
+      external_source: externalSource,
+      language: this.language,
+    });
+    const parsed = parseFindResults(raw, mediaHint);
+    return this.buildCandidatesFromSearchResults(parsed.slice(0, this.maxResults));
+  }
+
+  private async resolveExternalSubjectHint(
+    hint: ExternalSubjectHint,
+  ): Promise<MediaSearchCandidate[]> {
+    if (hint.imdbId) {
+      try {
+        const byImdb = await this.lookupByTmdbFind(hint.imdbId, "imdb_id", hint.mediaHint);
+        if (byImdb.length > 0) return byImdb;
+      } catch {
+        // Fall through to title+year lookup if /find failed.
+      }
+    }
+
+    const searchQueries: string[] = [];
+    const seenQuery = new Set<string>();
+    const addQuery = (q: string | undefined) => {
+      const clean = q?.trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (seenQuery.has(key)) return;
+      seenQuery.add(key);
+      searchQueries.push(clean);
+    };
+    addQuery(hint.title);
+    addQuery(hint.originalTitle);
+    for (const alias of hint.aliases ?? []) {
+      if (searchQueries.length >= 3) break;
+      addQuery(alias);
+    }
+
+    const collected: TmdbSearchResult[] = [];
+    const seenResult = new Set<string>();
+    for (const q of searchQueries) {
+      const endpoint =
+        hint.mediaHint === "movie"
+          ? "search/movie"
+          : hint.mediaHint === "tv"
+            ? "search/tv"
+            : "search/multi";
+      const params: Record<string, string> = {
+        query: q,
+        include_adult: "false",
+        language: this.language,
+        page: "1",
+      };
+      const raw = await this.get(endpoint, params);
+      const forcedType = hint.mediaHint;
+      for (const item of parseSearchResults(raw, forcedType)) {
+        const key = `${item.media_type}:${item.id}`;
+        if (seenResult.has(key)) continue;
+        seenResult.add(key);
+        collected.push(item);
+      }
+      if (collected.length >= this.maxResults) break;
+    }
+
+    const ranked = rankExternalHintResults(collected, hint).slice(0, this.maxResults);
+    return this.buildCandidatesFromSearchResults(ranked);
+  }
+
+  private async buildCandidatesFromSearchResults(
+    results: readonly TmdbSearchResult[],
+  ): Promise<MediaSearchCandidate[]> {
     const candidates: MediaSearchCandidate[] = [];
     let tvDetailsRequests = 0;
+    let movieDetailsRequests = 0;
 
     for (const result of results) {
       if (result.media_type === "movie") {
-        candidates.push(movieSearchCandidate(result));
+        let details: TmdbMovieDetails | null = null;
+        if (
+          titleNeedsChineseLocalization(result.title) &&
+          movieDetailsRequests < this.tvDetailsLimit
+        ) {
+          movieDetailsRequests += 1;
+          details = await this.getMovieDetails(result.id).catch(() => null);
+        }
+        candidates.push(movieSearchCandidate(result, details));
       }
 
       if (result.media_type === "tv") {
@@ -412,6 +602,16 @@ export class TmdbSearchProvider implements MediaSearchProvider {
     return parseTvDetails(
       await this.get(`tv/${tmdbId}`, {
         language: this.language,
+        append_to_response: "alternative_titles,translations",
+      }),
+    );
+  }
+
+  private async getMovieDetails(tmdbId: number): Promise<TmdbMovieDetails> {
+    return parseMovieDetails(
+      await this.get(`movie/${tmdbId}`, {
+        language: this.language,
+        append_to_response: "alternative_titles,translations",
       }),
     );
   }
@@ -430,7 +630,14 @@ export function createTmdbMetadataProvider(
 
 export function createTmdbSearchProvider(
   accesses: TmdbAccess[],
-  opts: { language?: string; fetchJson?: TmdbFetchJson; maxResults?: number; tvDetailsLimit?: number } = {},
+  opts: {
+    language?: string;
+    fetchJson?: TmdbFetchJson;
+    maxResults?: number;
+    tvDetailsLimit?: number;
+    externalFetchText?: ExternalTextFetch;
+    bangumiAccessToken?: string;
+  } = {},
 ): TmdbSearchProvider {
   return new TmdbSearchProvider({ accesses, ...opts });
 }
@@ -524,7 +731,7 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
       title,
       originalTitle: normalizeTitle(details.original_name) || title,
       year: yearFromDate(details.first_air_date),
-      aliases: aliasList(title, details.original_name),
+      aliases: aliasList(title, details.original_name, details.localized_aliases),
       posterPath: details.poster_path,
       backdropPath: details.backdrop_path,
       overview: details.overview,
@@ -617,7 +824,7 @@ export async function prepareMovieTarget(input: {
       originalTitle: normalizeTitle(details.original_title) || title,
       year: yearFromDate(details.release_date),
       releaseDate: details.release_date || null,
-      aliases: aliasList(title, details.original_title),
+      aliases: aliasList(title, details.original_title, details.localized_aliases),
       posterPath: details.poster_path,
       backdropPath: details.backdrop_path,
       overview: details.overview,
@@ -681,7 +888,7 @@ export async function prepareSeriesTarget(input: {
       title,
       originalTitle: normalizeTitle(details.original_name) || title,
       year: yearFromDate(details.first_air_date),
-      aliases: aliasList(title, details.original_name),
+      aliases: aliasList(title, details.original_name, details.localized_aliases),
       posterPath: details.poster_path,
       backdropPath: details.backdrop_path,
       overview: details.overview,
@@ -719,14 +926,55 @@ async function defaultFetchJson(url: string, init: TmdbFetchInit): Promise<unkno
   return response.json();
 }
 
+function parseAlternativeTitles(value: unknown): TmdbAlternativeTitle[] {
+  if (!isRecord(value)) return [];
+  const rawList = Array.isArray(value["titles"])
+    ? value["titles"]
+    : Array.isArray(value["results"])
+      ? value["results"]
+      : [];
+  const out: TmdbAlternativeTitle[] = [];
+  for (const item of rawList) {
+    if (!isRecord(item)) continue;
+    const country = stringValue(item["iso_3166_1"]).trim();
+    const title = stringValue(item["title"]).trim();
+    if (country && title) {
+      out.push({ country, title });
+    }
+  }
+  return out;
+}
+
+function parseTranslations(value: unknown): TmdbTranslation[] {
+  if (!isRecord(value) || !Array.isArray(value["translations"])) return [];
+  const out: TmdbTranslation[] = [];
+  for (const item of value["translations"]) {
+    if (!isRecord(item)) continue;
+    const country = stringValue(item["iso_3166_1"]).trim();
+    const language = stringValue(item["iso_639_1"]).trim();
+    const data = isRecord(item["data"]) ? item["data"] : null;
+    const title = data ? (stringValue(data["title"]).trim() || stringValue(data["name"]).trim()) : "";
+    if (language && title) {
+      out.push({ country, language, title });
+    }
+  }
+  return out;
+}
+
 function parseTvDetails(value: unknown): TmdbTvDetails {
   if (!isRecord(value)) {
     throw new Error("TMDB TV details response must be an object");
   }
+  const localized = resolveLocalizedTmdbTitle({
+    title: stringValue(value["name"]),
+    originalTitle: stringValue(value["original_name"]),
+    alternatives: parseAlternativeTitles(value["alternative_titles"]),
+    translations: parseTranslations(value["translations"]),
+  });
   return {
     id: numberValue(value["id"]),
-    name: stringValue(value["name"]),
-    original_name: stringValue(value["original_name"]),
+    name: localized.title,
+    original_name: localized.originalTitle,
     first_air_date: stringValue(value["first_air_date"]),
     number_of_episodes: numberValue(value["number_of_episodes"]),
     overview: stringValue(value["overview"]),
@@ -751,6 +999,7 @@ function parseTvDetails(value: unknown): TmdbTvDetails {
     origin_country: Array.isArray(value["origin_country"])
       ? value["origin_country"].filter((country): country is string => typeof country === "string")
       : [],
+    localized_aliases: localized.aliases,
   };
 }
 
@@ -758,10 +1007,16 @@ function parseMovieDetails(value: unknown): TmdbMovieDetails {
   if (!isRecord(value)) {
     throw new Error("TMDB movie details response must be an object");
   }
+  const localized = resolveLocalizedTmdbTitle({
+    title: stringValue(value["title"]),
+    originalTitle: stringValue(value["original_title"]),
+    alternatives: parseAlternativeTitles(value["alternative_titles"]),
+    translations: parseTranslations(value["translations"]),
+  });
   return {
     id: numberValue(value["id"]),
-    title: stringValue(value["title"]),
-    original_title: stringValue(value["original_title"]),
+    title: localized.title,
+    original_title: localized.originalTitle,
     release_date: stringValue(value["release_date"]),
     overview: stringValue(value["overview"]),
     poster_path: optionalStringOrNull(value["poster_path"]),
@@ -779,6 +1034,7 @@ function parseMovieDetails(value: unknown): TmdbMovieDetails {
           .map((country) => country["iso_3166_1"])
           .filter((code): code is string => typeof code === "string")
       : [],
+    localized_aliases: localized.aliases,
   };
 }
 
@@ -854,18 +1110,77 @@ type TmdbSearchResult =
       backdrop_path: string | null;
     };
 
-function parseSearchResults(value: unknown): TmdbSearchResult[] {
+function parseSearchResults(
+  value: unknown,
+  forcedMediaType?: "movie" | "tv",
+): TmdbSearchResult[] {
   if (!isRecord(value)) {
     throw new Error("TMDB search response must be an object");
   }
   if (!Array.isArray(value["results"])) {
     return [];
   }
-  return value["results"].filter(isRecord).flatMap(optionalSearchResult);
+  return value["results"]
+    .filter(isRecord)
+    .flatMap((entry) => optionalSearchResult(entry, forcedMediaType));
 }
 
-function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[] {
-  const mediaType = value["media_type"];
+function parseFindResults(
+  value: unknown,
+  mediaHint?: "movie" | "tv",
+): TmdbSearchResult[] {
+  if (!isRecord(value)) {
+    throw new Error("TMDB find response must be an object");
+  }
+  const movies = Array.isArray(value["movie_results"])
+    ? value["movie_results"]
+        .filter(isRecord)
+        .flatMap((entry) => optionalSearchResult(entry, "movie"))
+    : [];
+  const tv = Array.isArray(value["tv_results"])
+    ? value["tv_results"]
+        .filter(isRecord)
+        .flatMap((entry) => optionalSearchResult(entry, "tv"))
+    : [];
+  return mediaHint === "tv" ? [...tv, ...movies] : [...movies, ...tv];
+}
+
+function rankExternalHintResults(
+  results: readonly TmdbSearchResult[],
+  hint: ExternalSubjectHint,
+): TmdbSearchResult[] {
+  const targets = [hint.title, hint.originalTitle, ...(hint.aliases ?? [])]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim().toLowerCase());
+
+  const score = (item: TmdbSearchResult): number => {
+    let s = 0;
+    if (hint.mediaHint && item.media_type === hint.mediaHint) s += 30;
+    const itemTitle = (item.media_type === "movie" ? item.title : item.name).trim().toLowerCase();
+    const itemOrig = (item.media_type === "movie" ? item.original_title : item.original_name).trim().toLowerCase();
+    if (targets.includes(itemTitle) || (itemOrig && targets.includes(itemOrig))) {
+      s += 50;
+    } else if (targets.some((t) => itemTitle.includes(t) || t.includes(itemTitle))) {
+      s += 20;
+    }
+    const itemYear = yearFromDate(item.media_type === "movie" ? item.release_date : item.first_air_date);
+    if (hint.year && itemYear > 0) {
+      const diff = Math.abs(hint.year - itemYear);
+      if (diff === 0) s += 40;
+      else if (diff === 1) s += 20;
+      else if (diff >= 3) s -= 20;
+    }
+    return s;
+  };
+
+  return [...results].sort((a, b) => score(b) - score(a));
+}
+
+function optionalSearchResult(
+  value: Record<string, unknown>,
+  forcedMediaType?: "movie" | "tv",
+): TmdbSearchResult[] {
+  const mediaType = forcedMediaType ?? value["media_type"];
   if (mediaType === "movie") {
     const title = normalizeTitle(stringValue(value["title"]));
     if (!title) {
@@ -906,32 +1221,72 @@ function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[
 }
 
 function tvSearchCandidate(result: Extract<TmdbSearchResult, { media_type: "tv" }>, details: TmdbTvDetails | null): MediaSearchCandidate {
-  const title = normalizeTitle(result.name);
+  const rawTitle = normalizeTitle(result.name);
+  const title =
+    details?.name && titleNeedsChineseLocalization(rawTitle) ? normalizeTitle(details.name) : rawTitle;
+  const originalTitle = normalizeTitle(details?.original_name || result.original_name) || title;
   return {
     tmdbId: result.id,
     mediaType: "tv",
     title,
-    originalTitle: normalizeTitle(result.original_name) || title,
+    originalTitle,
     year: yearFromDate(result.first_air_date),
-    overview: result.overview,
-    posterPath: result.poster_path,
-    backdropPath: result.backdrop_path,
+    overview: result.overview || details?.overview || "",
+    posterPath: result.poster_path ?? details?.poster_path ?? null,
+    backdropPath: result.backdrop_path ?? details?.backdrop_path ?? null,
     seasons: details ? searchSeasonsFromTvDetails(details) : [],
   };
 }
 
-function movieSearchCandidate(result: Extract<TmdbSearchResult, { media_type: "movie" }>): MediaSearchCandidate {
-  const title = normalizeTitle(result.title);
+function movieSearchCandidate(
+  result: Extract<TmdbSearchResult, { media_type: "movie" }>,
+  details: TmdbMovieDetails | null = null,
+): MediaSearchCandidate {
+  const rawTitle = normalizeTitle(result.title);
+  const title =
+    details?.title && titleNeedsChineseLocalization(rawTitle) ? normalizeTitle(details.title) : rawTitle;
+  const originalTitle = normalizeTitle(details?.original_title || result.original_title) || title;
   return {
     tmdbId: result.id,
     mediaType: "movie",
     title,
-    originalTitle: normalizeTitle(result.original_title) || title,
+    originalTitle,
     year: yearFromDate(result.release_date),
-    releaseDate: result.release_date || null,
-    overview: result.overview,
-    posterPath: result.poster_path,
-    backdropPath: result.backdrop_path,
+    releaseDate: result.release_date || details?.release_date || null,
+    overview: result.overview || details?.overview || "",
+    posterPath: result.poster_path ?? details?.poster_path ?? null,
+    backdropPath: result.backdrop_path ?? details?.backdrop_path ?? null,
+    seasons: [],
+  };
+}
+
+function tvDetailsToSearchCandidate(details: TmdbTvDetails): MediaSearchCandidate {
+  const title = normalizeTitle(details.name);
+  return {
+    tmdbId: details.id,
+    mediaType: "tv",
+    title,
+    originalTitle: normalizeTitle(details.original_name) || title,
+    year: yearFromDate(details.first_air_date),
+    overview: details.overview,
+    posterPath: details.poster_path,
+    backdropPath: details.backdrop_path,
+    seasons: searchSeasonsFromTvDetails(details),
+  };
+}
+
+function movieDetailsToSearchCandidate(details: TmdbMovieDetails): MediaSearchCandidate {
+  const title = normalizeTitle(details.title);
+  return {
+    tmdbId: details.id,
+    mediaType: "movie",
+    title,
+    originalTitle: normalizeTitle(details.original_title) || title,
+    year: yearFromDate(details.release_date),
+    releaseDate: details.release_date || null,
+    overview: details.overview,
+    posterPath: details.poster_path,
+    backdropPath: details.backdrop_path,
     seasons: [],
   };
 }
@@ -1127,12 +1482,26 @@ function normalizeTitle(value: string): string {
   return value.trim();
 }
 
-function aliasList(title: string, originalTitle: string): string[] {
-  const normalizedOriginal = normalizeTitle(originalTitle);
-  if (!normalizedOriginal || normalizedOriginal === title) {
-    return [];
+function aliasList(title: string, originalTitle: string, localizedAliases?: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalizedTitle = normalizeTitle(title);
+  if (normalizedTitle) {
+    seen.add(normalizedTitle.toLowerCase());
   }
-  return [normalizedOriginal];
+  const out: string[] = [];
+  const add = (candidate: string | undefined) => {
+    const normalized = candidate ? normalizeTitle(candidate) : "";
+    if (!normalized) return;
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(normalized);
+  };
+  add(originalTitle);
+  for (const alias of localizedAliases ?? []) {
+    add(alias);
+  }
+  return out;
 }
 
 function yearFromDate(value: string): number {

@@ -1,5 +1,6 @@
 import {
   buildEmbyItemId,
+  classifyMediaSubCategory,
   createTmdbMetadataProvider,
   episodePartsFromCode,
   formatPlaybackProgressLabel,
@@ -12,8 +13,10 @@ import {
   prepareSeriesTarget,
   queueSeriesInitialization,
   queueTrackingInitialization,
+  tmdbKindForMediaType,
   type EpisodeCopyFileStatus,
   type EpisodeStatusCell,
+  type MediaSubCategory,
   type MediaTitle,
   type PlaybackProgress,
   type PreparedSeriesTarget,
@@ -690,6 +693,8 @@ export interface LibraryWallEntry {
   title: string;
   year: number;
   type: "movie" | "tv" | "anime";
+  /** Derived display/filter sub-category (e.g. 国产剧 / 日韩剧 / 欧美剧 / 国漫 / 日番 / 华语电影 / 外语电影). */
+  subCategory?: MediaSubCategory;
   posterPath: string | null;
   seasonCount: number;
   obtainedEpisodes: number;
@@ -722,6 +727,28 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
     const list = byTitle.get(state.title.tmdbId) ?? [];
     list.push(state);
     byTitle.set(state.title.tmdbId, list);
+  }
+
+  // Batch-load persisted TMDB genres in one cache-only DB query (0 live TMDB calls)
+  // so fine-grained sub-categories (综艺 / 纪录片 / 动画电影 / 国产剧 / 日韩剧 / 欧美剧...)
+  // are available on the library wall without extra latency.
+  const cachedGenresByKey = new Map<string, string[]>();
+  if (repository.listTmdbEnrichments && byTitle.size > 0) {
+    const lookupKeys: Array<{ tmdbKind: "movie" | "tv"; tmdbId: number }> = [];
+    const seenKey = new Set<string>();
+    for (const [tmdbId, titleStates] of byTitle) {
+      const tmdbKind = tmdbKindForMediaType(titleStates[0]!.title.type);
+      const key = `${tmdbKind}:${tmdbId}`;
+      if (seenKey.has(key)) continue;
+      seenKey.add(key);
+      lookupKeys.push({ tmdbKind, tmdbId });
+    }
+    const enrichments = await repository.listTmdbEnrichments(lookupKeys).catch(() => []);
+    for (const record of enrichments) {
+      if (record.seasonNumber === 0 && record.titleData?.genres?.length) {
+        cachedGenresByKey.set(`${record.tmdbKind}:${record.tmdbId}`, record.titleData.genres);
+      }
+    }
   }
 
   const entries: LibraryWallEntry[] = [];
@@ -776,11 +803,20 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
     // An unreleased movie is 预定 (reserved), not 有缺集 — its anchor reads aired=1
     // but it simply hasn't come out yet.
     const unreleased = title.type === "movie" && isMovieUnreleased(title.releaseDate, now);
+    const cachedGenres = cachedGenresByKey.get(`${tmdbKindForMediaType(title.type)}:${tmdbId}`);
+    const subCategory = classifyMediaSubCategory({
+      mediaType: title.type,
+      ...(cachedGenres ? { genres: cachedGenres } : {}),
+      ...(title.originCountries ? { originCountries: title.originCountries } : {}),
+      title: title.title,
+      originalTitle: title.originalTitle,
+    });
     entries.push({
       tmdbId,
       title: title.title,
       year: title.year,
       type: title.type,
+      subCategory,
       posterPath,
       seasonCount: bySeasonNum.size,
       obtainedEpisodes: obtained,

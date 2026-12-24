@@ -40,6 +40,11 @@ import {
   type TmdbTitleEnrichment,
 } from "./domain.js";
 import { isDriveFileNotFoundError, type DriveDownloadLink } from "./ports.js";
+import {
+  classifyMediaSubCategory,
+  normalizeCategoryAlias,
+  type MediaSubCategory,
+} from "./media-classification.js";
 import { compareReliableQuality, formatQualityBadge, reliableQualityTier } from "./media-quality.js";
 import type { TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { getStorageBrand, isRegisteredStorageProvider } from "./storage-brands.js";
@@ -2225,6 +2230,33 @@ interface DtoContext {
   familyPlaybackBinding?: VirtualEmbyContext["familyPlaybackBinding"];
 }
 
+function subCategoryTagForMovie(movie: CatalogMovie): MediaSubCategory {
+  return classifyMediaSubCategory({
+    mediaType: "movie",
+    ...(movie.enrichment?.genres ? { genres: movie.enrichment.genres } : {}),
+    ...(movie.title.originCountries ? { originCountries: movie.title.originCountries } : {}),
+    title: movie.title.title,
+    originalTitle: movie.title.originalTitle,
+  });
+}
+
+function subCategoryTagForSeries(series: CatalogSeries): MediaSubCategory {
+  return classifyMediaSubCategory({
+    mediaType: series.mediaType,
+    ...(series.enrichment?.genres ? { genres: series.enrichment.genres } : {}),
+    ...(series.title.originCountries ? { originCountries: series.title.originCountries } : {}),
+    title: series.title.title,
+    originalTitle: series.title.originalTitle,
+  });
+}
+
+function buildSubCategoryTagFields(tag: MediaSubCategory): Record<string, unknown> {
+  return {
+    Tags: [tag],
+    TagItems: [{ Name: tag, Id: deterministicNamedId("tag", tag) }],
+  };
+}
+
 function buildMovieDto(
   movie: CatalogMovie,
   dtoCtx: DtoContext,
@@ -2272,6 +2304,7 @@ function buildMovieDto(
       : undefined,
     CanDownload: true,
     ...buildCinemaMetadataFields(movie.enrichment, dtoCtx),
+    ...buildSubCategoryTagFields(subCategoryTagForMovie(movie)),
     ...images,
     MediaSources: mediaSources,
     UserData: buildUserDataDto(movie.progress),
@@ -2310,6 +2343,7 @@ function buildSeriesDto(
     ChildCount: series.seasons.length,
     RecursiveItemCount: allEpisodes.length,
     ...buildCinemaMetadataFields(series.enrichment, dtoCtx),
+    ...buildSubCategoryTagFields(subCategoryTagForSeries(series)),
     ...images,
     UserData: {
       PlaybackPositionTicks: 0,
@@ -2936,10 +2970,10 @@ export async function handleVirtualEmbyRequest(
     };
   }
 
-  // Filters: GET /Items/Filters & GET /Items/Filters2 (genre / year / studio filter bar)
+  // Filters: GET /Items/Filters & GET /Items/Filters2 (genre / tag / year / studio filter bar)
   if (method === "GET" && lower[0] === "items" && (lower[1] === "filters" || lower[1] === "filters2")) {
     const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? undefined;
-    const { genres, studios, years } = collectCatalogFilters(catalog, parentId);
+    const { genres, studios, tags, years } = collectCatalogFilters(catalog, parentId);
     if (lower[1] === "filters2") {
       return {
         kind: "json",
@@ -2947,7 +2981,7 @@ export async function handleVirtualEmbyRequest(
         body: {
           Genres: genres.map((name) => ({ Name: name, Id: deterministicNamedId("genre", name) })),
           Studios: studios.map((name) => ({ Name: name, Id: deterministicNamedId("studio", name) })),
-          Tags: [],
+          Tags: tags.map((name) => ({ Name: name, Id: deterministicNamedId("tag", name) })),
           OfficialRatings: [],
         },
       };
@@ -2957,7 +2991,7 @@ export async function handleVirtualEmbyRequest(
       status: 200,
       body: {
         Genres: genres,
-        Tags: [],
+        Tags: tags,
         OfficialRatings: [],
         Years: years,
       },
@@ -3134,6 +3168,8 @@ export async function handleVirtualEmbyRequest(
     const filters = parseCsvSet(req.query.get("Filters") ?? req.query.get("filters"));
     const genres = parseDelimitedSet(req.query.get("Genres") ?? req.query.get("genres"));
     const genreIds = parseDelimitedSet(req.query.get("GenreIds") ?? req.query.get("genreIds"));
+    const tags = parseDelimitedSet(req.query.get("Tags") ?? req.query.get("tags"));
+    const tagIds = parseDelimitedSet(req.query.get("TagIds") ?? req.query.get("tagIds"));
     const studios = parseDelimitedSet(req.query.get("Studios") ?? req.query.get("studios"));
     const studioIds = parseDelimitedSet(req.query.get("StudioIds") ?? req.query.get("studioIds"));
     const personIds = parseDelimitedSet(req.query.get("PersonIds") ?? req.query.get("personIds"));
@@ -3171,6 +3207,8 @@ export async function handleVirtualEmbyRequest(
       ...(filters.size > 0 ? { filters } : {}),
       ...(genres.size > 0 ? { genres } : {}),
       ...(genreIds.size > 0 ? { genreIds } : {}),
+      ...(tags.size > 0 ? { tags } : {}),
+      ...(tagIds.size > 0 ? { tagIds } : {}),
       ...(studios.size > 0 ? { studios } : {}),
       ...(studioIds.size > 0 ? { studioIds } : {}),
       ...(personIds.size > 0 ? { personIds } : {}),
@@ -3301,6 +3339,19 @@ export async function handleVirtualEmbyRequest(
       status: 200,
       body: { SearchHints: hints, TotalRecordCount: hints.length },
     };
+  }
+
+  // Tags: GET /Tags (derived sub-category tags for client category filters)
+  if (method === "GET" && lower[0] === "tags") {
+    const parentId = req.query.get("ParentId") ?? req.query.get("parentId") ?? undefined;
+    const { tags } = collectCatalogFilters(catalog, parentId);
+    const items = tags.map((name) => ({
+      Name: name,
+      ServerId: serverId,
+      Id: deterministicNamedId("tag", name),
+      Type: "Tag",
+    }));
+    return { kind: "json", status: 200, body: { Items: items, TotalRecordCount: items.length, StartIndex: 0 } };
   }
 
   // Genres / Studios / Persons (empty valid collections)
@@ -4115,49 +4166,58 @@ function findSingleItemDto(
 function collectCatalogFilters(
   catalog: AccountCatalog,
   parentId?: string,
-): { genres: string[]; studios: string[]; years: number[] } {
+): { genres: string[]; studios: string[]; tags: string[]; years: number[] } {
   const genreSet = new Set<string>();
   const studioSet = new Set<string>();
+  const tagSet = new Set<string>();
   const yearSet = new Set<number>();
-  const absorb = (year: number | undefined, enrichment: TmdbTitleEnrichment | null) => {
+  const absorb = (
+    year: number | undefined,
+    enrichment: TmdbTitleEnrichment | null,
+    subCategoryTag?: MediaSubCategory,
+  ) => {
     if (year && Number.isInteger(year) && year > 1800) yearSet.add(year);
+    if (subCategoryTag) tagSet.add(subCategoryTag);
     if (!enrichment) return;
     for (const g of enrichment.genres) genreSet.add(g);
     for (const s of enrichment.studios) studioSet.add(s);
   };
 
   if (!parentId) {
-    for (const m of catalog.movies) absorb(m.title.year, m.enrichment);
-    for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment);
-    for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment);
+    for (const m of catalog.movies) absorb(m.title.year, m.enrichment, subCategoryTagForMovie(m));
+    for (const s of catalog.tvSeries) absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
+    for (const s of catalog.animeSeries) absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
   } else {
     const parent = parseEmbyItemId(parentId);
     if (parent?.kind === "library") {
       if (parent.library === "movies") {
-        for (const m of catalog.movies) absorb(m.title.year, m.enrichment);
+        for (const m of catalog.movies) absorb(m.title.year, m.enrichment, subCategoryTagForMovie(m));
       } else {
-        for (const s of seriesForLibrary(catalog, parent.library)) absorb(s.title.year, s.enrichment);
+        for (const s of seriesForLibrary(catalog, parent.library)) {
+          absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
+        }
       }
     } else if (parent?.kind === "movie") {
       const m = catalog.movieById.get(parentId);
-      if (m) absorb(m.title.year, m.enrichment);
+      if (m) absorb(m.title.year, m.enrichment, subCategoryTagForMovie(m));
     } else if (parent?.kind === "series") {
       const s = catalog.seriesById.get(parentId);
-      if (s) absorb(s.title.year, s.enrichment);
+      if (s) absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
     } else if (parent?.kind === "season") {
       const sea = catalog.seasonById.get(parentId);
       const s = sea ? catalog.seriesById.get(sea.seriesId) : undefined;
-      if (s) absorb(s.title.year, s.enrichment);
+      if (s) absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
     } else if (parent?.kind === "episode") {
       const ep = catalog.episodeById.get(parentId);
       const s = ep ? catalog.seriesById.get(ep.seriesId) : undefined;
-      if (s) absorb(s.title.year, s.enrichment);
+      if (s) absorb(s.title.year, s.enrichment, subCategoryTagForSeries(s));
     }
   }
 
   return {
     genres: [...genreSet].sort((a, b) => a.localeCompare(b, "zh-Hans-CN")),
     studios: [...studioSet].sort((a, b) => a.localeCompare(b, "zh-Hans-CN")),
+    tags: [...tagSet].sort((a, b) => a.localeCompare(b, "zh-Hans-CN")),
     years: [...yearSet].sort((a, b) => b - a),
   };
 }
@@ -4170,6 +4230,8 @@ interface ItemQueryOptions {
   filters?: Set<string>;
   genres?: Set<string>;
   genreIds?: Set<string>;
+  tags?: Set<string>;
+  tagIds?: Set<string>;
   studios?: Set<string>;
   studioIds?: Set<string>;
   personIds?: Set<string>;
@@ -4296,6 +4358,24 @@ function queryItems(
     dtos = dtos.filter((d) => {
       const list = Array.isArray(d["GenreItems"]) ? d["GenreItems"] : [];
       return list.some((g) => isRecord(g) && typeof g["Id"] === "string" && opts.genreIds!.has(g["Id"].toLowerCase()));
+    });
+  }
+  if (opts.tags && opts.tags.size > 0) {
+    const normalizedTargets = new Set<string>();
+    for (const rawTag of opts.tags) {
+      normalizedTargets.add(rawTag.toLowerCase());
+      const canonical = normalizeCategoryAlias(rawTag);
+      if (canonical) normalizedTargets.add(canonical.toLowerCase());
+    }
+    dtos = dtos.filter((d) => {
+      const list = Array.isArray(d["Tags"]) ? d["Tags"] : [];
+      return list.some((t) => typeof t === "string" && normalizedTargets.has(t.toLowerCase()));
+    });
+  }
+  if (opts.tagIds && opts.tagIds.size > 0) {
+    dtos = dtos.filter((d) => {
+      const list = Array.isArray(d["TagItems"]) ? d["TagItems"] : [];
+      return list.some((t) => isRecord(t) && typeof t["Id"] === "string" && opts.tagIds!.has(t["Id"].toLowerCase()));
     });
   }
   if (opts.studios && opts.studios.size > 0) {

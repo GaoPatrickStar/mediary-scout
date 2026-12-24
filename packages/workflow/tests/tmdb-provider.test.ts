@@ -66,7 +66,7 @@ describe("TmdbMetadataProvider", () => {
     });
 
     expect(requests).toEqual([
-      "https://api.themoviedb.org/3/tv/289271?language=zh-CN",
+      "https://api.themoviedb.org/3/tv/289271?language=zh-CN&append_to_response=alternative_titles%2Ctranslations",
       "https://api.themoviedb.org/3/tv/289271/season/1?language=zh-CN",
     ]);
     expect(target).toEqual({
@@ -713,7 +713,7 @@ describe("TmdbSearchProvider", () => {
 
     expect(requests).toEqual([
       "https://tmdb.test/3/search/multi?query=%E7%BF%98%E6%A5%9A&include_adult=false&language=zh-CN&page=1",
-      "https://tmdb.test/3/tv/289271?language=zh-CN",
+      "https://tmdb.test/3/tv/289271?language=zh-CN&append_to_response=alternative_titles%2Ctranslations",
     ]);
     expect(candidates).toEqual([
       {
